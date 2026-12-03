@@ -1,4 +1,4 @@
-"""Restricted-area activity from NAIPS — is R609 (Evans Head) hot right now?
+"""Restricted-area activity from NAIPS — are R609 / R638A-C (Evans Head) hot?
 
 Uses the documented `restricted-area-status` operation of Airservices' NAIPS
 SOAP briefing service, the same data behind the website's "Restricted Area
@@ -19,6 +19,11 @@ How NAIPS reports state, per the XSD and live responses:
     default state, with its own vertical limits. For a NOTAM-type area that
     means active. No periods = deactivated — the website's green cell.
   * Times are UTC with no zone suffix.
+
+Every watched area is fetched in one batched request (NAIPS takes five per
+request) through StatusCache, so the R609 and R638A/B/C watches cost one
+round trip between them, and /ra or "status" answered moments after a check
+costs none.
 
 The watch loop (RestrictedAreaWatch) is kept free of Discord so the tests can
 drive it with a fake clock and a fake fetch.
@@ -52,6 +57,19 @@ _PASSWORD_RE = re.compile(r"[a-zA-Z0-9]{7,20}")
 
 class NaipsError(RuntimeError):
     pass
+
+
+class NaipsStatusError(NaipsError):
+    """NAIPS answered, but with a status other than SUCCESS."""
+
+    def __init__(self, status: str, detail: str):
+        self.status = status.upper()
+        self.detail = detail.strip()
+        super().__init__(f"NAIPS status {self.status}: {self.detail or 'no detail'}")
+
+    def unknown_areas(self) -> list[str]:
+        """Areas NAIPS said it doesn't know ("Restricted area R601A is unknown")."""
+        return [a.upper() for a in re.findall(r"area\s+(\S+?)\s+is\s+unknown", self.detail, re.I)]
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +174,15 @@ def _tag(element) -> str:
 
 
 def _child(element, name: str):
-    return element.find(f"{{{NS}}}{name}") if element is not None else None
+    # Match on local name so a namespace prefix change on NAIPS's side (or an
+    # unqualified element) doesn't silently turn every area "deactivated".
+    if element is None:
+        return None
+    return next((c for c in element if _tag(c) == name), None)
+
+
+def _children(element, name: str) -> list:
+    return [c for c in element if _tag(c) == name] if element is not None else []
 
 
 def _text(element, name: str) -> str:
@@ -168,7 +194,7 @@ def _utc(value: str) -> Optional[datetime]:
     if not value:
         return None
     try:
-        parsed = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
@@ -182,7 +208,7 @@ def _altitude(element) -> str:
     if kind in ("SFC", "UNL", "GND"):
         return kind
     if kind == "FL":
-        return f"FL{int(value):03d}" if value.isdigit() else "FL"
+        return f"FL{int(value):03d}" if value.isdigit() else (f"FL{value}" if value else "FL")
     if value:
         return f"{value} ft" + (" AGL" if kind == "AGL" else "")
     return kind
@@ -210,9 +236,10 @@ def parse_response(xml_text: str) -> dict[str, RaStatus]:
     except ElementTree.ParseError as exc:
         raise NaipsError(f"NAIPS returned unparseable XML: {exc}") from None
 
-    fault = root.find(f".//{{{SOAP_NS}}}Fault")
+    fault = next((e for e in root.iter() if _tag(e) == "Fault"), None)
     if fault is not None:
-        raise NaipsError(f"NAIPS fault: {(fault.findtext('faultstring') or 'unspecified').strip()}")
+        reason = next((e.text for e in fault.iter() if _tag(e) in ("faultstring", "Text") and e.text), None)
+        raise NaipsError(f"NAIPS fault: {(reason or 'unspecified').strip()}")
 
     rsp = next((e for e in root.iter() if _tag(e) == "restricted-area-status-rsp"), None)
     if rsp is None:
@@ -220,14 +247,14 @@ def parse_response(xml_text: str) -> dict[str, RaStatus]:
     status = (rsp.get("status") or "").upper()
     if status != "SUCCESS":
         detail = _text(rsp, "info") or "no detail"
-        raise NaipsError(f"NAIPS status {status or '?'}: {detail}")
+        raise NaipsStatusError(status or "?", detail)
 
     out: dict[str, RaStatus] = {}
-    for group in rsp.findall(f"{{{NS}}}group"):
-        for st in group.findall(f"{{{NS}}}status"):
+    for group in _children(rsp, "group"):
+        for st in _children(group, "status"):
             limits = _child(st, "limits")
             periods = []
-            for p in st.findall(f"{{{NS}}}period"):
+            for p in _children(st, "period"):
                 window = _child(p, "period")
                 start, end = _utc(_text(window, "from")), _utc(_text(window, "till"))
                 if start is None or end is None:
@@ -241,6 +268,8 @@ def parse_response(xml_text: str) -> dict[str, RaStatus]:
                     comment=_text(p, "comment"),
                 ))
             name = _area_name(st.get("id", ""))
+            if not name:
+                continue
             out[name] = RaStatus(
                 area=name,
                 type=_text(st, "type") or "Other",
@@ -261,23 +290,110 @@ def _short_error(exc: Exception) -> str:
         return "DNS lookup for www.airservicesaustralia.com failed (network/DNS outage on this host)"
     if isinstance(exc, requests.Timeout):
         return "request timed out"
+    if "RemoteDisconnected" in text or "Connection reset" in text or "ConnectionResetError" in text:
+        return "connection dropped by NAIPS"
     m = re.search(r"Caused by (\w+)\(", text)
     return m.group(1) if m else text[:200]
+
+
+# One pooled session: keep-alive saves a TLS handshake per check and the
+# handshake is where most of the flaky resets used to land.
+_session_lock = threading.Lock()
+_session: Optional[requests.Session] = None
+
+
+def _http_post(url: str, data: bytes, headers: dict, timeout) -> requests.Response:
+    global _session
+    with _session_lock:
+        if _session is None:
+            _session = requests.Session()
+        session = _session
+    try:
+        return session.post(url, data=data, headers=headers, timeout=timeout)
+    except (requests.ConnectionError, requests.Timeout):
+        # A pooled socket NAIPS already closed fails like this; drop the pool
+        # so the retry opens a fresh connection.
+        with _session_lock:
+            if _session is session:
+                _session = None
+        session.close()
+        raise
+
+
+# Upstream statuses worth another go. NAIPS sits behind a load balancer that
+# answers 502/503/504 for a few seconds at a time.
+_RETRY_HTTP = {429, 500, 502, 503, 504}
+# NAIPS statuses that describe a fault in our request — retrying can't help.
+_FINAL_STATUSES = {"INVALID", "UNAUTHORISED", "UNAUTHORIZED", "DENIED", "AUTHENTICATION"}
+
+MAX_AREAS_PER_REQUEST = 5
+
+
+def _fetch_chunk(areas: list[str], user: str, secret: str, hours: int,
+                 timeout, retry_delays: tuple[float, ...],
+                 sleep: Callable[[float], None]) -> dict[str, RaStatus]:
+    body = build_request(areas, user, secret, hours)
+    last_error = "unknown error"
+    for attempt in range(len(retry_delays) + 1):
+        retry = False
+        try:
+            # requests verifies TLS against certifi. Never disable that here —
+            # the request body carries the NAIPS password.
+            resp = _http_post(
+                ENDPOINT,
+                data=body,
+                headers={"Content-Type": "text/xml; charset=utf-8",
+                         "SOAPAction": "restricted-area-status"},
+                timeout=timeout,
+            )
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            last_error = f"NAIPS unreachable: {_short_error(exc)}"
+            retry = True
+        except requests.RequestException as exc:
+            raise NaipsError(_scrub(f"NAIPS unreachable: {exc}", user, secret)) from None
+        else:
+            text = resp.text or ""
+            if resp.status_code != 200 and "Envelope" not in text[:500]:
+                last_error = f"NAIPS HTTP {resp.status_code}: {text[:300]}"
+                retry = resp.status_code in _RETRY_HTTP
+                if not retry:
+                    raise NaipsError(_scrub(last_error, user, secret))
+            else:
+                try:
+                    return parse_response(text)
+                except NaipsStatusError as exc:
+                    if exc.status in _FINAL_STATUSES or exc.unknown_areas():
+                        raise NaipsStatusError(exc.status, _scrub(exc.detail, user, secret)) from None
+                    last_error = str(exc)
+                    retry = True
+                except NaipsError as exc:
+                    # Truncated or garbled body — almost always a dropped
+                    # connection mid-response. Ask again.
+                    last_error = str(exc)
+                    retry = True
+        if retry and attempt < len(retry_delays):
+            sleep(retry_delays[attempt])
+            continue
+        break
+    raise NaipsError(_scrub(last_error, user, secret))
 
 
 def fetch_status(
     areas: list[str],
     credentials: Optional[tuple[str, str]] = None,
-    timeout: float = 30.0,
+    timeout=(10.0, 30.0),
     retry_delays: tuple[float, ...] = (2.0, 5.0, 10.0),
     sleep: Callable[[float], None] = time.sleep,
+    hours: int = 24,
 ) -> dict[str, RaStatus]:
-    """Ask NAIPS for the next 24 h of status for up to five restricted areas.
+    """Ask NAIPS for the next `hours` of status for any number of areas.
 
-    Connection-level failures (DNS lookups, resets, timeouts) are retried after
-    each of `retry_delays` — the host's resolver drops out for a few seconds at
-    a time, and one blip shouldn't fail the check. Raises NaipsError with a
-    scrubbed message on any failure that survives the retries.
+    Areas go five to a request (the NAIPS limit). Connection failures, 5xx
+    answers and garbled bodies are retried after each of `retry_delays`.
+    An area NAIPS doesn't know is dropped and the rest re-asked, so one typo
+    in RA_WATCH can't blind the whole watch; it is simply absent from the
+    result. Raises NaipsError with a scrubbed message on anything else that
+    survives the retries.
     """
     credentials = credentials or credentials_from_env()
     if credentials is None:
@@ -286,32 +402,73 @@ def fetch_status(
     invalid = validation_error(user, secret)
     if invalid:
         raise NaipsError(invalid)
-    body = build_request(areas, user, secret)
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            # requests verifies TLS against certifi. Never disable that here — the
-            # request body carries the NAIPS password.
-            resp = requests.post(
-                ENDPOINT,
-                data=body,
-                headers={"Content-Type": "text/xml; charset=utf-8",
-                         "SOAPAction": "restricted-area-status"},
-                timeout=timeout,
-            )
-            break
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            if attempt < len(retry_delays):
-                sleep(retry_delays[attempt])
-                continue
-            raise NaipsError(_scrub(f"NAIPS unreachable: {_short_error(exc)}", user, secret)) from None
-        except requests.RequestException as exc:
-            raise NaipsError(_scrub(f"NAIPS unreachable: {exc}", user, secret)) from None
-    if resp.status_code != 200 and "Envelope" not in resp.text[:500]:
-        raise NaipsError(_scrub(f"NAIPS HTTP {resp.status_code}: {resp.text[:300]}", user, secret))
-    try:
-        return parse_response(resp.text)
-    except NaipsError as exc:
-        raise NaipsError(_scrub(str(exc), user, secret)) from None
+
+    wanted: list[str] = []
+    for a in areas:
+        a = a.strip().upper()
+        if a and a not in wanted:
+            wanted.append(a)
+    out: dict[str, RaStatus] = {}
+    for i in range(0, len(wanted), MAX_AREAS_PER_REQUEST):
+        chunk = wanted[i:i + MAX_AREAS_PER_REQUEST]
+        while chunk:
+            try:
+                out.update(_fetch_chunk(chunk, user, secret, hours, timeout, retry_delays, sleep))
+                break
+            except NaipsStatusError as exc:
+                unknown = [a for a in exc.unknown_areas() if a in chunk]
+                if not unknown:
+                    raise
+                chunk = [a for a in chunk if a not in unknown]
+    return out
+
+
+class StatusCache:
+    """One batched NAIPS fetch shared by every watch and command.
+
+    ``get(max_age)`` returns the last result if it is younger than
+    ``max_age`` seconds, otherwise fetches every area at once. Concurrent
+    callers wait for the one fetch in flight instead of each starting their
+    own. The last good result is kept through failures so a status command
+    can still say what NAIPS showed last.
+    """
+
+    def __init__(self, areas: list[str], fetch: Optional[Callable[[list[str]], dict]] = None,
+                 clock: Callable[[], float] = time.monotonic):
+        self.areas = [a.upper() for a in areas]
+        self._fetch = fetch or (lambda a: fetch_status(a))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.result: dict[str, RaStatus] = {}
+        self.fetched_at: Optional[datetime] = None
+        self._fetched_mono: Optional[float] = None
+        self.last_error = ""
+
+    def age(self) -> Optional[float]:
+        return None if self._fetched_mono is None else self._clock() - self._fetched_mono
+
+    def get(self, max_age: float = 60.0) -> dict[str, RaStatus]:
+        with self._lock:
+            age = self.age()
+            if age is not None and age < max_age:
+                return self.result
+            try:
+                result = self._fetch(self.areas)
+            except Exception as exc:
+                self.last_error = str(exc)
+                raise
+            self.result = result
+            self.fetched_at = datetime.now(timezone.utc)
+            self._fetched_mono = self._clock()
+            self.last_error = ""
+            return result
+
+    def area(self, area: str, max_age: float = 60.0) -> RaStatus:
+        result = self.get(max_age)
+        status = result.get(area.upper())
+        if status is None:
+            raise NaipsError(f"NAIPS returned no status for {area.upper()}")
+        return status
 
 
 # ---------------------------------------------------------------------------

@@ -195,40 +195,130 @@ watch.step(t0 + timedelta(minutes=10))
 check("a blip that recovers stays silent", errors, [])
 
 section("Fetch retries")
-import requests as _rq
-_real_post = _rq.post
+_real_post = R._http_post
 _attempts: list = []
 _slept: list = []
+CREDS = ("ABC123", "secretpw1")
+
+
+class _Resp:
+    def __init__(self, status_code: int, text: str):
+        self.status_code = status_code
+        self.text = text
+
+
+import requests as _rq
+
 
 def _flaky_post(*a, **kw):
     _attempts.append(1)
     if len(_attempts) < 3:
         raise _rq.ConnectionError("Failed to resolve 'www.airservicesaustralia.com' ([Errno 8] nodename nor servname provided)")
-    class _Resp:
-        status_code = 500
-        text = "boom"
-    return _Resp()
+    return _Resp(403, "boom")
 
-_rq.post = _flaky_post
+R._http_post = _flaky_post
 try:
     try:
-        R.fetch_status(["R609"], credentials=("ABC123", "secretpw1"), sleep=_slept.append)
+        R.fetch_status(["R609"], credentials=CREDS, sleep=_slept.append)
     except R.NaipsError as exc:
-        check("retries a DNS blip then reaches NAIPS", str(exc).startswith("NAIPS HTTP 500"), True)
+        check("retries a DNS blip then reaches NAIPS", str(exc).startswith("NAIPS HTTP 403"), True)
     check("two retries before success", (len(_attempts), _slept), (3, [2.0, 5.0]))
 
     def _dead_post(*a, **kw):
         raise _rq.ConnectionError("HTTPSConnectionPool(...): Max retries exceeded (Caused by NameResolutionError(\"Failed to resolve 'www.airservicesaustralia.com'\"))")
-    _rq.post = _dead_post
+    R._http_post = _dead_post
     _slept.clear()
     try:
-        R.fetch_status(["R609"], credentials=("ABC123", "secretpw1"), sleep=_slept.append)
+        R.fetch_status(["R609"], credentials=CREDS, sleep=_slept.append)
         check("persistent DNS failure raises", False, True)
     except R.NaipsError as exc:
         check("persistent DNS failure gives a short message", "DNS lookup" in str(exc) and "HTTPSConnectionPool" not in str(exc), True)
     check("gives up after the retry schedule", _slept, [2.0, 5.0, 10.0])
+
+    # 502 from the load balancer, then a truncated body, then the real answer.
+    seq = [_Resp(502, "<html>Bad Gateway</html>"), _Resp(200, R609_XML[:120]), _Resp(200, R609_XML)]
+    R._http_post = lambda *a, **kw: seq.pop(0)
+    _slept.clear()
+    got = R.fetch_status(["R609"], credentials=CREDS, sleep=_slept.append)
+    check("502 and a truncated body are both retried", (list(got), _slept), (["R609"], [2.0, 5.0]))
+
+    seq = [_Resp(401, "nope")]
+    R._http_post = lambda *a, **kw: seq.pop(0)
+    try:
+        R.fetch_status(["R609"], credentials=CREDS, sleep=_slept.append)
+    except R.NaipsError as exc:
+        check("a 4xx is not retried", "HTTP 401" in str(exc) and not seq, True)
+
+    # Password echoed back in an error must not leak.
+    R._http_post = lambda *a, **kw: _Resp(400, "bad requestor ABC123 password secretpw1")
+    try:
+        R.fetch_status(["R609"], credentials=CREDS, sleep=lambda s: None)
+    except R.NaipsError as exc:
+        check("errors are scrubbed", "secretpw1" not in str(exc) and "ABC123" not in str(exc), True)
+
+    # Batching: one request for up to five areas, an unknown area dropped.
+    bodies: list = []
+    MULTI = R609_XML.replace('<status id="R609-YBBB-R">',
+        '<status id="R638A-YBBB-R"><type>NOTAM</type></status><status id="R638B-YBBB-R"><type>NOTAM</type></status><status id="R609-YBBB-R">')
+
+    def _batch_post(url, data, headers, timeout):
+        bodies.append(data.decode())
+        if "R601A" in data.decode():
+            return _Resp(200, INVALID_XML)
+        return _Resp(200, MULTI)
+    R._http_post = _batch_post
+    got = R.fetch_status(["R609", "r638a", "R638B", "R609"], credentials=CREDS, sleep=lambda s: None)
+    check("one request for several areas", len(bodies), 1)
+    check("areas de-duplicated and upper-cased", bodies[0].count("<restricted-area>"), 3)
+    check("every area parsed", sorted(got), ["R609", "R638A", "R638B"])
+    bodies.clear()
+    got = R.fetch_status(["R609", "R601A"], credentials=CREDS, sleep=lambda s: None)
+    check("unknown area dropped, the rest still answered", ("R609" in got, "R601A" in got, len(bodies)), (True, False, 2))
+    bodies.clear()
+    R.fetch_status([f"R{n}" for n in range(600, 607)], credentials=CREDS, sleep=lambda s: None)
+    check("more than five areas split across requests", [b.count("<restricted-area>") for b in bodies], [5, 2])
+    check("lookahead hours sent", "<duration>PT72H</duration>" in R.build_request(["R609"], *CREDS, hours=72).decode(), True)
 finally:
-    _rq.post = _real_post
+    R._http_post = _real_post
+
+section("Shared status cache")
+calls: list = []
+clock = [0.0]
+
+
+def _cache_fetch(areas):
+    calls.append(list(areas))
+    if clock[0] >= 500:
+        raise R.NaipsError("NAIPS unreachable: request timed out")
+    return {a: R.RaStatus(area=a, type="NOTAM") for a in areas if a != "R638C"}
+
+
+cache = R.StatusCache(["R609", "R638A", "R638C"], fetch=_cache_fetch, clock=lambda: clock[0])
+cache.area("R609", max_age=90)
+clock[0] = 30
+cache.area("R638A", max_age=90)
+check("watches inside max_age share one fetch", len(calls), 1)
+check("the fetch asks for every area at once", calls[0], ["R609", "R638A", "R638C"])
+clock[0] = 200
+cache.area("R609", max_age=90)
+check("a stale cache fetches again", len(calls), 2)
+try:
+    cache.area("R638C")
+    check("missing area raises", False, True)
+except R.NaipsError as exc:
+    check("missing area raises a clear error", "no status for R638C" in str(exc), True)
+clock[0] = 500
+try:
+    cache.get(max_age=0)
+except R.NaipsError:
+    pass
+check("last good result kept through a failure", (sorted(cache.result), bool(cache.last_error)), (["R609", "R638A"], True))
+
+section("Namespace-agnostic parsing")
+bare = R609_XML.replace(' xmlns="http://www.airservicesaustralia.com/naips/xsd"', "")
+check("an unqualified response still parses", list(R.parse_response(bare)), ["R609"])
+zulu = GROUP_XML.replace("2026-11-01T22:00:42", "2026-11-01T22:00:42Z")
+check("a Z suffix on times is accepted", R.parse_response(zulu)["R625A"].periods[0].start, utc(2026, 11, 1, 22, 0, 42))
 
 section("Restart does not re-alert")
 with tempfile.TemporaryDirectory() as tmp:

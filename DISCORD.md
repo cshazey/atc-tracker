@@ -211,12 +211,13 @@ Every command reply appears in `#commands`, and any station mute/unmute or globa
 
 ## Restricted-area channel (`DISCORD_CHANNEL_R609_ACTIVITY`)
 
-**Purpose:** is R609 (Evans Head Air Weapons Range) active? The data comes from NAIPS: the SOAP `restricted-area-status` operation, which is the same data as the website's Restricted Area Briefing. It uses `NAIPS_USERNAME` / `NAIPS_PASSWORD` from `.env`.
+**Purpose:** are the Evans Head restricted areas active? That is **R609** (RA3, no clearances) and **R638A/B/C** (RA2, clearance not assured), NAIPS code EVX / 0943. The data comes from NAIPS: the SOAP `restricted-area-status` operation, which is the same data as the website's Restricted Area Briefing. It uses `NAIPS_USERNAME` / `NAIPS_PASSWORD` from `.env`. All four areas are fetched in one request.
 
-- A **pinned status board** shows active or deactivated, the NOTAM'd periods for the next 24 h, limits and NOTAM id. It is updated on every check.
-- **`@here` alert** when R609 goes **ACTIVE**, and again when it **DEACTIVATES**. Both are mirrored to `#alerts` without a ping.
-- Checks run 07:00–19:00 local (`RA_WATCH_HOURS`): every 30 min while idle, and every 15 min once active, until NAIPS shows it deactivated. The watch also checks a minute after any NOTAM'd start or end time it already knows about.
-- If it is still active at 19:00, one unpinged "still active" note is posted and checks resume at 07:00.
-- `/ra` gives the status now. `/ra R625A` works for any restricted area.
+- One **pinned status board** covers all four areas: active or deactivated, the NOTAM'd periods for the next 72 h (`RA_LOOKAHEAD_HOURS`), limits and NOTAM id. It is updated on every check.
+- **Type `status`** in this channel (or in `#commands`, or to the Telegram bot) for a fresh status of every area. `/ra` does the same; `/r638` gives only R638A/B/C, and `/ra R625A` works for any restricted area. If NAIPS is unreachable, the reply shows the last good check and its time.
+- **`@here` alert** when an area goes **ACTIVE**, and again when it **DEACTIVATES**. Areas that change in the same check go out as one alert (R638A/B/C activating together is one ping). Alerts are mirrored to `#alerts` without a ping.
+- Checks run 07:00–19:00 local (`RA_WATCH_HOURS`): every 30 min while idle, and every 15 min once an area is active, until NAIPS shows it deactivated. The watch also checks a minute after any NOTAM'd start or end time it already knows about.
+- If an area is still active at 19:00, one unpinged "still active" note is posted and checks resume at 07:00.
+- NAIPS failures: connection drops, DNS blips, 5xx answers and truncated replies are retried (2 s, 5 s, 10 s) on a kept-alive connection. Only an outage that lasts 3 checks is reported in `#commands`, once for all areas, plus once on recovery.
 
-Add more areas with `RA_WATCH=R609,R625A`. Each one posts to `DISCORD_CHANNEL_<AREA>_ACTIVITY`, or to the airspace channel if that is not set.
+Change the list with `RA_WATCH=R609,R638A,R638B,R638C,R625A`. Each area posts to `DISCORD_CHANNEL_<AREA>_ACTIVITY`. R638A/B/C fall back to `DISCORD_CHANNEL_R638_ACTIVITY` and then to the R609 channel. Anything else falls back to the airspace channel. Areas in the same channel share one board.

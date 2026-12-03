@@ -2714,16 +2714,67 @@ def _digest_loop(state: SharedState) -> None:
 
 
 # --- restricted-area watch (NAIPS) -----------------------------------------
+#
+# Every watched area (R609 + R638A/B/C by default) is fetched in one NAIPS
+# request through a shared StatusCache. Areas that share a Discord channel
+# share one pinned board, and transitions seen in the same check go out as one
+# @here message, so R638A/B/C activating together is one ping, not three.
 
-_RA_BOARD_MARKERS = ("Restricted area status",)
+_RA_BOARD_MARKER = "Restricted area status"
 _ra_watches: dict = {}            # area -> restricted_area.RestrictedAreaWatch
-_ra_board_message: dict = {}      # area -> pinned message id
-_ra_board_last: dict = {}         # area -> last rendered description
+_ra_cache: Optional["restricted_area.StatusCache"] = None
+_ra_board_message: dict = {}      # channel id -> pinned message id
+_ra_board_last: dict = {}         # channel id -> last rendered description
+_ra_next_check: dict = {}         # area -> datetime of its next scheduled check
+_ra_area_error: dict = {}         # area -> last error text ("" when healthy)
+_ra_board_lock = threading.Lock()
+_ra_pending: list = []            # (area, kind, status, now, info) awaiting flush
+_ra_pending_lock = threading.Lock()
+_ra_flush_timer: Optional[threading.Timer] = None
+_ra_failing: set = set()          # areas whose watch currently reports an outage
+_ra_failing_lock = threading.Lock()
+_RA_COALESCE_SEC = 4.0
 
 
 def _ra_label(area: str) -> str:
     name = config.RA_LABELS.get(area, "")
     return f"{area} {name}".strip()
+
+
+def _ra_short(area: str) -> str:
+    """'R638A (RA2)' — the area with its conditional status, when known."""
+    cond = config.RA_CONDITIONAL.get(area)
+    return f"{area} ({cond})" if cond else area
+
+
+def _ra_compact(areas) -> str:
+    """['R609','R638A','R638B','R638C'] -> 'R609, R638A/B/C'."""
+    out: list = []
+    for area in areas:
+        m = re.match(r"(R\d+)([A-Z])$", area)
+        prev = re.match(r"(R\d+)[A-Z](/[A-Z])*$", out[-1]) if out else None
+        if m and prev and prev.group(1) == m.group(1):
+            out[-1] += "/" + m.group(2)
+        else:
+            out.append(area)
+    return ", ".join(out)
+
+
+def _ra_group_name(areas) -> str:
+    labels = {config.RA_LABELS.get(a, "") for a in areas}
+    if labels and all("Evans Head" in l for l in labels):
+        return f"Evans Head ({_ra_compact(areas)})"
+    return _ra_compact(areas)
+
+
+def _ra_channel_areas() -> dict:
+    """{channel id: [areas]} in RA_WATCH order."""
+    out: dict = {}
+    for area in config.RA_WATCH:
+        channel_id = config.RA_DISCORD_CHANNELS.get(area)
+        if channel_id:
+            out.setdefault(channel_id, []).append(area)
+    return out
 
 
 def _ra_local(dt: Optional[datetime], with_date: bool = False) -> str:
@@ -2739,42 +2790,54 @@ def _ra_period_line(status, period) -> str:
             f" · {status.limits(period)}{notam}")
 
 
-def _ra_board_embed(area: str, status=None, active: bool = False,
-                    checked: Optional[datetime] = None,
-                    next_check: Optional[datetime] = None,
-                    error: str = "") -> dict:
-    title = f"\U0001f6e1️ Restricted area status — {_ra_label(area)}"
+def _ra_area_lines(area: str, status, now: datetime, upcoming_max: int = 2,
+                   bold=lambda t: f"**{t}**") -> list:
+    """One area's state as a few lines. `bold` picks Markdown or HTML."""
     if status is None:
+        return [f"⚪ {bold(_ra_short(area))} — no status from NAIPS yet"]
+    active = status.is_active(now)
+    current = status.active_period(now)
+    if active:
+        head = f"\U0001f534 {bold(_ra_short(area))} — {bold('ACTIVE')}"
+        if current:
+            head += f" until {_ra_local(current.end, True)} · {status.limits(current)}"
+            if current.notam:
+                head += f" · NOTAM {current.notam}"
+        elif status.type == "H24":
+            head += " (H24, as published)"
+    else:
+        head = f"\U0001f7e2 {bold(_ra_short(area))} — deactivated"
+    lines = [head]
+    for p in [p for p in status.periods if p.start > now][:upcoming_max]:
+        lines.append(f"    next: {_ra_period_line(status, p)}")
+    return lines
+
+
+def _ra_board_embed(areas: list, statuses: dict, checked: Optional[datetime] = None,
+                    next_check: Optional[datetime] = None, error: str = "") -> dict:
+    title = f"\U0001f6e1️ {_RA_BOARD_MARKER} — {_ra_group_name(areas)}"
+    if not any(statuses.get(a) for a in areas):
         return {"title": title, "description": error or "Starting up…",
                 "color": 0x95A5A6, "footer": {"text": f"updated {_now_ts()}"}}
     now = checked or datetime.now(timezone.utc)
+    active = [a for a in areas if statuses.get(a) is not None and statuses[a].is_active(now)]
     lines = []
     if active:
-        current = status.active_period(now)
-        lines.append("\U0001f534 **ACTIVE**")
-        if current:
-            lines.append(f"Until **{_ra_local(current.end, True)}** · {status.limits(current)}")
-            if current.notam:
-                lines.append(f"NOTAM {current.notam}")
-        elif status.type == "H24":
-            lines.append("Active as published (H24)")
+        lines.append(f"\U0001f534 **{_ra_compact(active)} ACTIVE**")
     else:
-        lines.append("\U0001f7e2 **Deactivated**")
-    upcoming = [p for p in status.periods if p.start > now]
-    if upcoming:
-        lines.append("\n**Scheduled (next 24 h)**")
-        lines += [_ra_period_line(status, p) for p in upcoming[:5]]
-    elif not active:
-        lines.append("No activation NOTAM'd in the next 24 h.")
-    if status.activity:
-        lines.append(f"\nActivity: {status.activity}")
+        lines.append("\U0001f7e2 **All deactivated**")
+    lines.append("")
+    for area in areas:
+        lines += _ra_area_lines(area, statuses.get(area), now)
+    if not any(p.start > now for a in areas if statuses.get(a) for p in statuses[a].periods) and not active:
+        lines.append(f"\nNo activation NOTAM'd in the next {config.RA_LOOKAHEAD_HOURS} h.")
     if error:
         lines.append(f"\n⚠ Last check failed: {error[:200]}")
-    hours = config.RA_WATCH_HOURS
+    lines.append("\nType `status` here for a fresh check.")
     footer = f"checked {_ra_local(checked)}"
     if next_check:
         footer += f" · next {_ra_local(next_check)}"
-    footer += f" · watch {hours} · source NAIPS"
+    footer += f" · watch {config.RA_WATCH_HOURS} · source NAIPS"
     return {
         "title": title,
         "description": "\n".join(lines)[:3800],
@@ -2785,88 +2848,154 @@ def _ra_board_embed(area: str, status=None, active: bool = False,
 
 
 def _init_ra_boards() -> None:
-    """Create or adopt each area's pinned status board. Main thread, startup only."""
+    """Create or adopt each channel's pinned status board. Main thread, startup only."""
     if not config.RA_WATCH_ENABLED:
         return
-    for area, channel_id in config.RA_DISCORD_CHANNELS.items():
-        if not channel_id:
-            continue
-        embed = _ra_board_embed(area)
-        markers = tuple(f"{m} — {_ra_label(area)}" for m in _RA_BOARD_MARKERS)
-        existing = _find_existing_status_message(channel_id, markers)
+    for channel_id, areas in _ra_channel_areas().items():
+        embed = _ra_board_embed(areas, {})
+        # Matches the older one-board-per-area titles too, so the R609 board
+        # pinned by earlier versions is taken over rather than orphaned.
+        existing = _find_existing_status_message(channel_id, (_RA_BOARD_MARKER,))
         if existing and _edit_discord(channel_id, existing, embed=embed):
-            _ra_board_message[area] = existing
+            _ra_board_message[channel_id] = existing
             continue
         message_id = _post_discord(channel_id, embed=embed)
         if message_id:
-            _ra_board_message[area] = message_id
+            _ra_board_message[channel_id] = message_id
             _pin_discord(channel_id, message_id)
+
+
+def _ra_render_board(channel_id: str) -> None:
+    areas = _ra_channel_areas().get(channel_id, [])
+    if not areas:
+        return
+    statuses = {}
+    checked = None
+    for area in areas:
+        watch = _ra_watches.get(area)
+        if watch is not None and watch.last_status is not None:
+            statuses[area] = watch.last_status
+            if watch.last_checked and (checked is None or watch.last_checked > checked):
+                checked = watch.last_checked
+    nexts = [_ra_next_check[a] for a in areas if _ra_next_check.get(a)]
+    errors = [_ra_area_error[a] for a in areas if _ra_area_error.get(a)]
+    embed = _ra_board_embed(areas, statuses, checked, min(nexts) if nexts else None,
+                            errors[0] if errors else "")
+    key = embed["description"]
+    message_id = _ra_board_message.get(channel_id)
+    if message_id:
+        _enqueue_discord(channel_id, embed=embed, message_id=message_id)
+    elif _ra_board_last.get(channel_id) != key:
+        _enqueue_discord(channel_id, embed=embed)
+    _ra_board_last[channel_id] = key
 
 
 def _ra_update_board(area: str, status, active: bool, checked, next_check, error: str = "") -> None:
     channel_id = config.RA_DISCORD_CHANNELS.get(area)
     if not channel_id:
         return
-    embed = _ra_board_embed(area, status, active, checked, next_check, error)
-    # The footer's clock changes every check; compare the substance only.
-    key = embed["description"]
-    message_id = _ra_board_message.get(area)
-    if message_id:
-        _enqueue_discord(channel_id, embed=embed, message_id=message_id)
-    elif _ra_board_last.get(area) != key:
-        _enqueue_discord(channel_id, embed=embed)
-    _ra_board_last[area] = key
+    with _ra_board_lock:
+        if next_check is not None:
+            _ra_next_check[area] = next_check
+        _ra_area_error[area] = error
+        _ra_render_board(channel_id)
 
 
 def _ra_event(area: str, kind: str, status, now: datetime, info: dict) -> None:
+    """Queue a transition; everything seen within a few seconds goes out together."""
+    global _ra_flush_timer
+    with _ra_pending_lock:
+        _ra_pending.append((area, kind, status, now, info))
+        if _ra_flush_timer is None:
+            _ra_flush_timer = threading.Timer(_RA_COALESCE_SEC, _ra_flush_events)
+            _ra_flush_timer.daemon = True
+            _ra_flush_timer.start()
+
+
+def _ra_flush_events() -> None:
+    global _ra_flush_timer
+    with _ra_pending_lock:
+        pending = list(_ra_pending)
+        _ra_pending.clear()
+        _ra_flush_timer = None
+    if not pending:
+        return
+    by_channel: dict = {}
+    for item in pending:
+        by_channel.setdefault(config.RA_DISCORD_CHANNELS.get(item[0], ""), []).append(item)
+    for channel_id, items in by_channel.items():
+        try:
+            _ra_post_events(channel_id, items)
+        except Exception as exc:
+            if _display_ref is not None:
+                _display_ref.log(Text(f"⚠ Restricted-area alert failed: {exc}", style="dim yellow"))
+
+
+def _ra_post_events(channel_id: str, items: list) -> None:
     """Activation / deactivation alerts. Both ping @here in the area's channel
     and are mirrored, unpinged, to #alerts."""
-    channel_id = config.RA_DISCORD_CHANNELS.get(area)
-    label = _ra_label(area)
-    since = info.get("since")
     interval = int(config.RA_ACTIVE_INTERVAL_MIN)
-    fields = []
-    if kind == restricted_area.EV_ACTIVATED:
-        current = status.active_period(now)
-        headline = f"\U0001f534 {area} ACTIVE"
-        desc = [f"**{label}** is now **ACTIVE** per NAIPS."]
-        if current:
-            fields += [
-                {"name": "Until", "value": _ra_local(current.end, True), "inline": True},
-                {"name": "Limits", "value": status.limits(current), "inline": True},
-            ]
-            if current.notam:
-                fields.append({"name": "NOTAM", "value": current.notam, "inline": True})
-        desc.append(f"Re-checking every {interval} min until it deactivates.")
-        color = 0xE74C3C
-    elif kind == restricted_area.EV_DEACTIVATED:
-        headline = f"\U0001f7e2 {area} DEACTIVATED"
-        desc = [f"**{label}** is now **deactivated** per NAIPS."]
-        if since:
-            mins = int((now - since).total_seconds() // 60)
-            desc.append(f"First seen active {_ra_local(since, True)} ({mins // 60} h {mins % 60:02d} m).")
-        upcoming = status.next_period(now)
-        if upcoming:
-            fields.append({"name": "Next scheduled", "value": _ra_period_line(status, upcoming),
-                           "inline": False})
-        color = 0x2ECC71
-    else:  # EV_WINDOW_CLOSED
-        current = status.active_period(now)
-        until = f" — NOTAM'd until {_ra_local(current.end, True)}" if current else ""
-        headline = f"\U0001f319 {area} still active"
-        desc = [f"Watch hours ({config.RA_WATCH_HOURS}) are over and **{label}** is still "
-                f"active{until}. Checks resume tomorrow morning."]
-        color = 0xE67E22
+    by_kind: dict = {}
+    for area, kind, status, now, info in items:
+        by_kind.setdefault(kind, []).append((area, status, now, info))
 
+    heads, desc, fields = [], [], []
+    acts = by_kind.get(restricted_area.EV_ACTIVATED, [])
+    deacts = by_kind.get(restricted_area.EV_DEACTIVATED, [])
+    closes = by_kind.get(restricted_area.EV_WINDOW_CLOSED, [])
+    if acts:
+        names = [a for a, *_ in acts]
+        heads.append(f"\U0001f534 {_ra_compact(names)} ACTIVE")
+        desc.append(f"**{_ra_compact(names)}** now **ACTIVE** per NAIPS.")
+        for area, status, now, info in acts:
+            current = status.active_period(now)
+            bits = []
+            if current:
+                bits.append(f"until {_ra_local(current.end, True)}")
+                bits.append(status.limits(current))
+                if current.notam:
+                    bits.append(f"NOTAM {current.notam}")
+            fields.append({"name": f"\U0001f534 {_ra_short(area)}",
+                           "value": " · ".join(bits) or "active", "inline": False})
+        desc.append(f"Re-checking every {interval} min until deactivated.")
+    if deacts:
+        names = [a for a, *_ in deacts]
+        heads.append(f"\U0001f7e2 {_ra_compact(names)} DEACTIVATED")
+        desc.append(f"**{_ra_compact(names)}** now **deactivated** per NAIPS.")
+        for area, status, now, info in deacts:
+            bits = []
+            since = info.get("since")
+            if since:
+                mins = int((now - since).total_seconds() // 60)
+                bits.append(f"active since {_ra_local(since, True)} ({mins // 60} h {mins % 60:02d} m)")
+            upcoming = status.next_period(now)
+            if upcoming:
+                bits.append(f"next {_ra_period_line(status, upcoming)}")
+            fields.append({"name": f"\U0001f7e2 {_ra_short(area)}",
+                           "value": " · ".join(bits) or "deactivated", "inline": False})
+    if closes:
+        names = [a for a, *_ in closes]
+        heads.append(f"\U0001f319 {_ra_compact(names)} still active")
+        desc.append(f"Watch hours ({config.RA_WATCH_HOURS}) are over and **{_ra_compact(names)}** "
+                    "still active. Checks resume tomorrow morning.")
+        for area, status, now, info in closes:
+            current = status.active_period(now)
+            if current:
+                fields.append({"name": f"\U0001f319 {_ra_short(area)}",
+                               "value": f"NOTAM'd until {_ra_local(current.end, True)}", "inline": False})
+
+    headline = " · ".join(heads)
+    important = bool(acts or deacts)
+    areas = [i[0] for i in items]
+    color = 0xE74C3C if acts else (0x2ECC71 if deacts else 0xE67E22)
     embed = {
-        "title": headline + (f" — {config.RA_LABELS[area]}" if area in config.RA_LABELS else ""),
+        "title": f"{headline} — {_ra_group_name(areas)}"[:250],
         "description": "\n".join(desc),
         "color": color,
-        "fields": fields,
+        "fields": fields[:25],
         "footer": {"text": f"{_now_ts()} · source NAIPS restricted area briefing"},
         "timestamp": _now_iso(),
     }
-    important = kind in (restricted_area.EV_ACTIVATED, restricted_area.EV_DEACTIVATED)
     if channel_id:
         _enqueue_discord(
             channel_id,
@@ -2877,42 +3006,63 @@ def _ra_event(area: str, kind: str, status, now: datetime, info: dict) -> None:
         )
     if DISCORD_ALERTS_CHANNEL_ID and DISCORD_ALERTS_CHANNEL_ID != channel_id:
         _enqueue_discord(DISCORD_ALERTS_CHANNEL_ID, embed=dict(embed), priority=important)
-    _post_telegram(f"<b>{html.escape(headline)}</b>\n{html.escape(' '.join(desc))}")
+    detail = " ".join(desc + [f"{f['name']}: {f['value']}" for f in fields])
+    _post_telegram(f"<b>{html.escape(headline)}</b>\n{html.escape(detail)}")
     if _display_ref is not None:
-        _display_ref.log(Text(f"\U0001f6e1 {headline}", style="bold red" if kind == restricted_area.EV_ACTIVATED else "bold green"))
+        _display_ref.log(Text(f"\U0001f6e1 {headline}", style="bold red" if acts else "bold green"))
 
 
 def _ra_error(area: str, message: str) -> None:
-    """Reported once per outage, and once on recovery (empty message)."""
+    """One message per outage across all areas (they share one NAIPS fetch),
+    and one when the last of them recovers."""
     watch = _ra_watches.get(area)
+    with _ra_failing_lock:
+        was_failing = bool(_ra_failing)
+        if message:
+            _ra_failing.add(area)
+        else:
+            _ra_failing.discard(area)
+        now_failing = bool(_ra_failing)
     if message:
-        if _display_ref is not None:
-            _display_ref.log(Text(f"⚠ NAIPS {area}: {message}", style="dim yellow"))
-        _enqueue_discord(DISCORD_COMMANDS_CHANNEL_ID,
-                         content=f"⚠️ NAIPS check for **{area}** failing: {message[:300]}")
+        if not was_failing:
+            if _display_ref is not None:
+                _display_ref.log(Text(f"⚠ NAIPS: {message}", style="dim yellow"))
+            _enqueue_discord(DISCORD_COMMANDS_CHANNEL_ID,
+                             content=f"⚠️ NAIPS restricted-area check failing: {message[:300]}")
         if watch is not None and watch.last_status is not None:
             _ra_update_board(area, watch.last_status, bool(watch.active),
                              watch.last_checked, None, message)
     else:
-        if _display_ref is not None:
-            _display_ref.log(Text(f"✅ NAIPS {area} reachable again", style="dim green"))
-        _enqueue_discord(DISCORD_COMMANDS_CHANNEL_ID,
-                         content=f"✅ NAIPS check for **{area}** reachable again")
+        if watch is not None and watch.last_status is not None:
+            _ra_update_board(area, watch.last_status, bool(watch.active),
+                             watch.last_checked, None, "")
+        if was_failing and not now_failing:
+            if _display_ref is not None:
+                _display_ref.log(Text("✅ NAIPS reachable again", style="dim green"))
+            _enqueue_discord(DISCORD_COMMANDS_CHANNEL_ID,
+                             content="✅ NAIPS restricted-area check reachable again")
+
+
+def _ra_get_cache() -> "restricted_area.StatusCache":
+    global _ra_cache
+    if _ra_cache is None:
+        hours = config.RA_LOOKAHEAD_HOURS
+        _ra_cache = restricted_area.StatusCache(
+            list(config.RA_WATCH),
+            fetch=lambda areas: restricted_area.fetch_status(areas, hours=hours),
+        )
+    return _ra_cache
 
 
 def _start_ra_watches(state: SharedState) -> None:
     window = restricted_area.parse_window(config.RA_WATCH_HOURS)
     os.makedirs(os.path.dirname(config.RA_STATE_FILE), exist_ok=True)
+    cache = _ra_get_cache()
     for area in config.RA_WATCH:
-        def fetch(area=area):
-            result = restricted_area.fetch_status([area])
-            if area not in result:
-                raise restricted_area.NaipsError(f"NAIPS returned no status for {area}")
-            return result[area]
-
         watch = restricted_area.RestrictedAreaWatch(
             area,
-            fetch=fetch,
+            # Watches waking within 90 s of each other share one NAIPS request.
+            fetch=lambda area=area: cache.area(area, max_age=90),
             on_event=lambda kind, st, now, info, area=area: _ra_event(area, kind, st, now, info),
             on_status=lambda st, active, now, nxt, area=area: _ra_update_board(area, st, active, now, nxt),
             on_error=lambda msg, area=area: _ra_error(area, msg),
@@ -2928,36 +3078,63 @@ def _start_ra_watches(state: SharedState) -> None:
         ).start()
 
 
-def _ra_command_text(arg: str) -> str:
-    areas = [arg.strip().upper()] if arg.strip() else list(config.RA_WATCH)
+def _ra_command_text(arg: str = "") -> str:
+    """Status of every watched area (or the ones named), in the HTML subset
+    both transports take. Reuses a check from the last 2 minutes; if NAIPS
+    is down it falls back to the last good result and says how old it is."""
     if not config.NAIPS_CONFIGURED:
         return "⚠ NAIPS not configured — set <code>NAIPS_USERNAME</code> and <code>NAIPS_PASSWORD</code>."
+    asked = [a.upper() for a in re.split(r"[\s,]+", arg.strip()) if a]
+    watched = list(config.RA_WATCH)
+    areas = asked or watched
+    cache = _ra_get_cache()
+    stale_note = ""
     try:
-        result = restricted_area.fetch_status(areas)
+        if all(a in watched for a in areas):
+            result = cache.get(max_age=120)
+            checked = cache.fetched_at
+        else:
+            result = restricted_area.fetch_status(areas, hours=config.RA_LOOKAHEAD_HOURS)
+            checked = datetime.now(timezone.utc)
     except restricted_area.NaipsError as exc:
-        return f"⚠ NAIPS: {html.escape(str(exc))}"
+        if cache.result and all(a in cache.result for a in areas):
+            result, checked = cache.result, cache.fetched_at
+            stale_note = (f"⚠ NAIPS unreachable just now ({html.escape(str(exc)[:150])}) — "
+                          f"showing the check from {_ra_local(checked)}")
+        else:
+            return f"⚠ NAIPS: {html.escape(str(exc))}"
     now = datetime.now(timezone.utc)
-    lines = []
+    active = [a for a in areas if result.get(a) is not None and result[a].is_active(now)]
+    title = _ra_group_name(areas)
+    summary = (f"\U0001f534 <b>{html.escape(_ra_compact(active))} ACTIVE</b>" if active
+               else "\U0001f7e2 <b>All deactivated</b>")
+    lines = [f"\U0001f6e1 <b>Restricted areas — {html.escape(title)}</b>",
+             f"{summary} · checked {_ra_local(checked)}"]
+    if stale_note:
+        lines.append(stale_note)
     for area in areas:
-        st = result.get(area)
-        if st is None:
-            lines.append(f"<b>{html.escape(area)}</b> — no status returned")
-            continue
-        active = st.is_active(now)
-        current = st.active_period(now)
-        head = "\U0001f534 ACTIVE" if active else "\U0001f7e2 deactivated"
-        lines.append(f"<b>{html.escape(_ra_label(area))}</b> — {head}")
-        if current:
-            lines.append(f"   until {_ra_local(current.end, True)} · {html.escape(st.limits(current))}"
-                         + (f" · NOTAM {current.notam}" if current.notam else ""))
-        for p in [p for p in st.periods if p.start > now][:3]:
-            lines.append(f"   next: {html.escape(_ra_period_line(st, p))}")
-        watch = _ra_watches.get(area)
-        if watch is not None:
-            lines.append(f"   watching {config.RA_WATCH_HOURS}, "
-                         f"{int(config.RA_IDLE_INTERVAL_MIN)} min idle / "
-                         f"{int(config.RA_ACTIVE_INTERVAL_MIN)} min while active")
+        for line in _ra_area_lines(area, result.get(area), now, upcoming_max=3,
+                                   bold=lambda t: f"<b>{html.escape(t)}</b>"):
+            lines.append(line)
+    if not active and not any(p.start > now for a in areas if result.get(a) for p in result[a].periods):
+        lines.append(f"No activation NOTAM'd in the next {config.RA_LOOKAHEAD_HOURS} h.")
+    if _ra_watches and any(a in _ra_watches for a in areas):
+        lines.append(f"<i>watching {config.RA_WATCH_HOURS} · "
+                     f"{int(config.RA_IDLE_INTERVAL_MIN)} min idle / "
+                     f"{int(config.RA_ACTIVE_INTERVAL_MIN)} min while active</i>")
     return "\n".join(lines)
+
+
+_RA_STATUS_WORDS = {"status", "ra", "ra status", "restricted", "restricted areas",
+                    "evans", "evans head", "r609", "r638"}
+
+
+def _is_ra_status_request(text: str) -> bool:
+    """Bare 'status' (no slash) and friends — what people type in the channel."""
+    if text.strip().startswith("/"):
+        return False   # /status is the station board; slash commands go to _handle_command
+    t = re.sub(r"[^a-z0-9 ]", "", text.strip().lower()).strip()
+    return t in _RA_STATUS_WORDS
 
 
 # ---------------------------------------------------------------------------
@@ -3229,6 +3406,9 @@ def _handle_command(
     respond: Callable[[str], None],
     source: str = "Telegram",
 ) -> None:
+    if _is_ra_status_request(text):
+        respond(_ra_command_text())
+        return
     if not text.startswith("/"):
         return
     parts = text.split(None, 2)
@@ -3278,7 +3458,8 @@ def _handle_command(
             "/heard QFA412 — recent radio mentions of a callsign\n"
             "/digest — post the daily digest now\n"
             "\n<b>Restricted areas (NAIPS)</b>\n"
-            "/ra — R609 Evans Head status now\n"
+            "status — R609 + R638A/B/C (Evans Head) status now\n"
+            "/ra — same as status\n"
             "/ra R625A — any restricted area's status\n\n"
             "/pause — suspend all transcription & forwarding\n"
             "/resume — restart transcription & forwarding\n"
@@ -3546,8 +3727,14 @@ def _handle_command(
             )
         respond("\n".join(lines))
 
-    elif cmd in ("ra", "r609"):
-        respond(_ra_command_text("R609" if cmd == "r609" else arg))
+    elif cmd in ("ra", "r609", "r638"):
+        if cmd == "r609":
+            arg = "R609"
+        elif cmd == "r638":
+            arg = " ".join(a for a in config.RA_WATCH if a.startswith("R638")) or "R638A R638B R638C"
+        else:
+            arg = " ".join(parts[1:])
+        respond(_ra_command_text(arg))
 
     elif cmd == "digest":
         if _post_digest():
@@ -3602,8 +3789,16 @@ def _telegram_command_listener(state: SharedState) -> None:
                 time.sleep(RECONNECT_DELAY_SEC)
 
 
-def _discord_command_listener(state: SharedState) -> None:
-    channel_id = DISCORD_COMMANDS_CHANNEL_ID
+def _discord_command_listener(state: SharedState, channel_id: Optional[str] = None,
+                              ra_only: bool = False) -> None:
+    """Polls a channel for commands. #commands takes every command; a
+    restricted-area channel (ra_only) answers only 'status' and /ra there."""
+    channel_id = channel_id or DISCORD_COMMANDS_CHANNEL_ID
+    if channel_id == DISCORD_COMMANDS_CHANNEL_ID:
+        respond = _discord_respond
+    else:
+        def respond(msg: str, channel_id=channel_id) -> None:
+            _post_discord(channel_id, content=_html_to_discord_md(msg))
     headers = {"Authorization": f"Bot {config.DISCORD_BOT_TOKEN}"}
     base_url = f"{_DISCORD_API}/channels/{channel_id}/messages"
     healthy = True
@@ -3657,8 +3852,13 @@ def _discord_command_listener(state: SharedState) -> None:
                     # One message may hold several commands, one per line.
                     for line in (msg.get("content") or "").splitlines():
                         line = line.strip()
-                        if line.startswith("/"):
-                            _handle_command(line, state, respond=_discord_respond, source="Discord")
+                        if ra_only:
+                            low = line.lower()
+                            if _is_ra_status_request(line) or low in ("/status", "/ra") or low.startswith("/ra "):
+                                arg = line.split(None, 1)[1] if low.startswith("/ra ") else ""
+                                respond(_ra_command_text(arg))
+                        elif line.startswith("/") or _is_ra_status_request(line):
+                            _handle_command(line, state, respond=respond, source="Discord")
                 seed_failed = False
         except Exception as exc:
             if not state.stop_event.is_set():
@@ -4176,6 +4376,17 @@ def main() -> None:
                 name="discord-cmd",
             )
             dc_cmd_thread.start()
+            if config.RA_WATCH_ENABLED:
+                # Listen in each restricted-area channel too, so "status"
+                # typed there is answered there.
+                for ra_channel in _ra_channel_areas():
+                    if ra_channel and ra_channel != DISCORD_COMMANDS_CHANNEL_ID:
+                        threading.Thread(
+                            target=_discord_command_listener,
+                            args=(state, ra_channel, True),
+                            daemon=True,
+                            name=f"discord-ra-{ra_channel[-4:]}",
+                        ).start()
 
         # Must start AFTER _discord_outbox exists: without it, _enqueue_discord
         # falls through to a blocking HTTP post on the calling thread, and the
