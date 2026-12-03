@@ -1,4 +1,5 @@
 import os
+import re
 
 # Load .env automatically so credentials work whether you use run.command
 # or call python3 atc_tracker.py directly.
@@ -829,23 +830,54 @@ HUGGINGFACE_TOKEN = os.environ.get("HUGGINGFACE_TOKEN", "")
 # ---------------------------------------------------------------------------
 # Restricted-area watch (restricted_area.py)
 #
-# Polls NAIPS for R609 — the Evans Head Air Weapons Range — during the watch
-# window and pings @here when it activates or deactivates. Once active it is
-# re-checked every RA_ACTIVE_INTERVAL_MIN until NAIPS shows it deactivated.
-# Each area posts to DISCORD_CHANNEL_<AREA>_ACTIVITY (falls back to the
-# airspace channel) and is mirrored to #alerts.
+# Polls NAIPS for the Evans Head Air Weapons Range — R609 (RA3) and the
+# R638A/B/C areas around it (RA2, NAIPS code EVX / 0943) — during the watch
+# window and pings @here when any of them activates or deactivates. Once an
+# area is active it is re-checked every RA_ACTIVE_INTERVAL_MIN until NAIPS
+# shows it deactivated. All areas go in one NAIPS request.
+#
+# Each area posts to DISCORD_CHANNEL_<AREA>_ACTIVITY. R638A/B/C fall back to
+# DISCORD_CHANNEL_R638_ACTIVITY, then to the R609 channel, so with only
+# DISCORD_CHANNEL_R609_ACTIVITY set all four share one channel and one board.
+# Anything else falls back to the airspace channel. Alerts are mirrored to
+# #alerts. Type "status" in that channel (or #commands) for all of them.
 # ---------------------------------------------------------------------------
-RA_WATCH = _csv("RA_WATCH", "R609")
-RA_LABELS = {"R609": "Evans Head Air Weapons Range"}
+RA_WATCH = _csv("RA_WATCH", "R609,R638A,R638B,R638C")
+RA_LABELS = {
+    "R609": "Evans Head Air Weapons Range",
+    "R638A": "Evans Head",
+    "R638B": "Evans Head",
+    "R638C": "Evans Head",
+}
+# Conditional status (DAH/ERSA): RA1 expect a clearance, RA2 clearance not
+# assured, RA3 no clearance.
+RA_CONDITIONAL = {"R609": "RA3", "R638A": "RA2", "R638B": "RA2", "R638C": "RA2"}
 RA_WATCH_HOURS = _str("RA_WATCH_HOURS", "07:00-19:00")
 RA_IDLE_INTERVAL_MIN = _num("RA_IDLE_INTERVAL_MIN", 30)
 RA_ACTIVE_INTERVAL_MIN = _num("RA_ACTIVE_INTERVAL_MIN", 15)
+# How far ahead to ask NAIPS for NOTAM'd periods; shows tomorrow's booking
+# (e.g. a Friday R638 activation) on the board a day or two early.
+RA_LOOKAHEAD_HOURS = int(_num("RA_LOOKAHEAD_HOURS", 72))
 RA_STATE_FILE = _str("RA_STATE_FILE", os.path.join(_DATA_DIR, "ra_state.json"))
-RA_DISCORD_CHANNELS = {
-    area: (os.environ.get(f"DISCORD_CHANNEL_{area}_ACTIVITY", "").strip()
-           or DISCORD_CHANNEL_AIRSPACE)
-    for area in RA_WATCH
-}
+
+
+def _ra_channel(area: str) -> str:
+    own = os.environ.get(f"DISCORD_CHANNEL_{area}_ACTIVITY", "").strip()
+    if own:
+        return own
+    family = re.match(r"(R\d+)[A-Z]?$", area)
+    if family and family.group(1) != area:
+        shared = os.environ.get(f"DISCORD_CHANNEL_{family.group(1)}_ACTIVITY", "").strip()
+        if shared:
+            return shared
+    if area.startswith("R638"):
+        evans = os.environ.get("DISCORD_CHANNEL_R609_ACTIVITY", "").strip()
+        if evans:
+            return evans
+    return DISCORD_CHANNEL_AIRSPACE
+
+
+RA_DISCORD_CHANNELS = {area: _ra_channel(area) for area in RA_WATCH}
 NAIPS_CONFIGURED = bool(
     (os.environ.get("NAIPS_USERNAME", "").strip() or os.environ.get("NAIPS_USER_ID", "").strip())
     and os.environ.get("NAIPS_PASSWORD", "").strip()
