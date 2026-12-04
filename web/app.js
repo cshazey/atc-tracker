@@ -3,8 +3,9 @@
  * Every request is relative ("api/…"), so the app works at the root of its
  * own port or mounted under a path by a reverse proxy (Tailscale serve).
  *
- * Text from the tracker can carry emoji (they suit Discord); this UI uses
- * its own icon set and colour code instead, so clean() strips them.
+ * The look follows Vector: monochrome, square, hairlines, small mono labels,
+ * and colour only where it means something (see app.css). Text from the
+ * tracker can carry emoji (they suit Discord); clean() strips them here.
  */
 'use strict';
 
@@ -22,7 +23,7 @@ const hhmm = (epoch, sec) => {
 };
 const ago = epoch => {
   const s = Math.max(0, Math.round(Date.now() / 1000 - epoch));
-  if (s < 60) return `${s}s ago`;
+  if (s < 60) return `${s} s ago`;
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min ago`;
 };
@@ -34,8 +35,9 @@ const until = epoch => {
 };
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 const compass = deg => COMPASS[Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
-const svg = (id, cls) => `<svg class="ic ${cls || ''}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
+const svg = id => `<svg class="ic" aria-hidden="true"><use href="#i-${id}"/></svg>`;
 const mobile = () => window.innerWidth <= 820;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
 
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({credentials: 'same-origin', cache: 'no-store'}, opts || {}));
@@ -46,21 +48,34 @@ async function api(path, opts) {
 const post = (path, body) => api(path, {method: 'POST', headers: {'Content-Type': 'application/json'},
   body: JSON.stringify(body)});
 
-// Short radio-position names, the way a controller would say them.
-const STN = {YBCG: 'BN CTR', YBCG_TWR: 'GC TWR', YSPT: 'SPT CTAF', YBBN: 'BN TWR'};
-const stn = icao => STN[icao] || icao || '';
+/* -------------------------------------------------------------- stations */
+// Each radio position is labelled ICAO + facility ("YBBN TWR") with its full
+// name beside it. The server owns the list (config.STREAMS); this is only the
+// fallback until it answers.
+let STATIONS = [
+  {icao: 'YBCG', code: 'YBCG CTR', name: 'Brisbane Centre'},
+  {icao: 'YBCG_TWR', code: 'YBCG TWR', name: 'Gold Coast Tower'},
+  {icao: 'YSPT', code: 'YSPT CTAF', name: 'Southport'},
+  {icao: 'YBBN', code: 'YBBN TWR', name: 'Brisbane Tower'},
+];
+const station = icao => STATIONS.find(s => s.icao === icao) || {icao, code: (icao || '').replace('_', ' '), name: icao || ''};
+const stn = icao => station(icao).code;
 
 const S = {
   board: null, selected: null, timeline: {}, ra: null, notes: [], alerts: [],
-  lastAlertId: 0, unseenAlerts: 0, tab: 'traffic', stations: new Set(), flaggedOnly: false,
-  search: '', alertCats: new Set(), sound: localStorage.getItem('atc.sound') === '1',
-  firstAlerts: true, zones: [],
+  lastAlertId: 0, unseenAlerts: 0, tab: 'traffic', flaggedOnly: false, search: '', alertCat: '',
+  sound: localStorage.getItem('atc.sound') === '1', firstAlerts: true, zones: [],
+  // Stations switched OFF, so a station added later shows up by default.
+  stationsOff: new Set(JSON.parse(localStorage.getItem('atc.stations.off') || '[]')),
 };
 
 /* ------------------------------------------------------------------ tabs */
 function setTab(tab) {
   S.tab = tab;
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  document.querySelectorAll('#tabs button').forEach(b => {
+    b.classList.toggle('on', b.dataset.tab === tab);
+    b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false');
+  });
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'pane-' + tab));
   document.body.classList.toggle('maptab', tab === 'map');
   if (tab === 'alerts') { S.unseenAlerts = 0; $('cntAlerts').textContent = ''; }
@@ -77,28 +92,31 @@ function tickClock() {
 }
 
 /* ------------------------------------------------------------- roles */
+// Colour means something or it isn't used: red emergency, amber military and
+// watched aircraft, white anything else of interest, grey everyone else.
 const ROLE = {
-  emergency: {tag: 'EMERG', c: '#ff4d4f'},
-  watch: {tag: 'WATCH', c: '#f472d0'},
-  military: {tag: 'MIL', c: '#ffb020'},
-  special: {tag: 'SVC', c: '#4da3ff'},
-  probable: {tag: 'PROB MIL', c: '#c8d3de'},
-  notable: {tag: 'NOTABLE', c: '#a78bfa'},
-  anon_fast: {tag: 'FAST', c: '#f5d90a'},
+  emergency: {word: 'Emergency', cls: 'c-emerg', c: '#ff3b30'},
+  watch: {word: 'Watched', cls: 'c-mil', c: '#ffae00'},
+  military: {word: 'Military', cls: 'c-mil', c: '#ffae00'},
+  special: {word: 'Services', cls: 'c-flag', c: '#edeff2'},
+  probable: {word: 'Probably military', cls: 'c-flag', c: '#edeff2'},
+  notable: {word: 'Notable', cls: 'c-flag', c: '#edeff2'},
+  anon_fast: {word: 'Fast, no ident', cls: 'c-flag', c: '#edeff2'},
 };
 const ROLE_ORDER = ['emergency', 'watch', 'military', 'special', 'probable', 'notable', 'anon_fast'];
-const CIVIL = '#6f8aa6';
+const CIVIL = '#80868e', SELECTED = '#38d5ff';
 const topRole = a => ROLE_ORDER.find(r => (a.roles || []).includes(r)) || (a.military ? 'military' : (a.probable ? 'probable' : ''));
 const colourFor = a => (ROLE[topRole(a)] || {}).c || CIVIL;
+const clsFor = a => (ROLE[topRole(a)] || {}).cls || '';
 const name = a => a.ident || a.reg || a.hex.toUpperCase();
-const EMERG_SQ = {'7500': 'HIJACK', '7600': 'RADIO FAIL', '7700': 'EMERGENCY'};
+const EMERG_SQ = {'7500': 'Hijack', '7600': 'Radio failure', '7700': 'Emergency'};
 
 // Australia's transition altitude is 10,000 ft: flight levels above it.
 function fmtAlt(a) {
   if (a.on_ground) return 'GND';
   if (a.alt_ft == null) return '—';
   if (a.alt_ft > 10500) return 'FL' + String(Math.round(a.alt_ft / 100)).padStart(3, '0');
-  return a.alt_ft.toLocaleString('en-AU');
+  return a.alt_ft.toLocaleString('en-AU') + ' ft';
 }
 const vsArrow = a => { const r = a.baro_rate || 0; return a.on_ground ? '' : (r > 300 ? '↑' : (r < -300 ? '↓' : '')); };
 const altBlock = a => (a.on_ground ? 'GND' : (a.alt_ft == null ? '---' : String(Math.round(a.alt_ft / 100)).padStart(3, '0')));
@@ -115,16 +133,15 @@ map.createPane('labels').style.zIndex = 350;
 map.getPane('labels').style.pointerEvents = 'none';
 L.tileLayer(ESRI + 'World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {maxZoom: 16, pane: 'labels'}).addTo(map);
 
-// Range rings round the home aerodrome, as on a radar display.
+// Range rings round the home aerodrome.
 for (const nm of [10, 20, 30, 50]) {
-  L.circle([ATC.lat, ATC.lon], {radius: nm * 1852, color: '#2b3d51', weight: 1, fill: false,
-    dashArray: nm % 20 ? '2,6' : null, interactive: false}).addTo(map);
+  L.circle([ATC.lat, ATC.lon], {radius: nm * 1852, color: '#edeff2', opacity: nm % 20 ? 0.08 : 0.14, weight: 1,
+    fill: false, interactive: false}).addTo(map);
   L.marker([ATC.lat + nm / 60, ATC.lon], {interactive: false, keyboard: false,
     icon: L.divIcon({className: 'rr-lbl', html: `${nm} NM`, iconSize: [40, 12], iconAnchor: [20, 14]})}).addTo(map);
 }
-L.marker([ATC.lat, ATC.lon], {keyboard: false, icon: L.divIcon({className: 'home-mk', iconSize: [22, 22], iconAnchor: [11, 11],
-  html: '<svg viewBox="0 0 22 22" width="22" height="22"><circle cx="11" cy="11" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/>'
-    + '<path d="M11 1v5M11 16v5M1 11h5M16 11h5" stroke="currentColor" stroke-width="1.6"/></svg>'})})
+L.marker([ATC.lat, ATC.lon], {keyboard: false, icon: L.divIcon({className: 'home-mk', iconSize: [20, 20], iconAnchor: [10, 10],
+  html: '<svg viewBox="0 0 20 20" width="20" height="20"><path d="M10 1v6M10 13v6M1 10h6M13 10h6" stroke="currentColor" stroke-width="1.4"/></svg>'})})
   .addTo(map).bindTooltip(ATC.icao, {direction: 'top', offset: [0, -8]});
 
 const zoneLayer = L.layerGroup().addTo(map);
@@ -140,8 +157,9 @@ function drawZones() {
     const hot = S.ra && z.id === S.ra.zone && raState === 'active';
     const soon = S.ra && z.id === S.ra.zone && raState === 'today';
     L.polygon(z.outline, {
-      color: hot ? '#ff4d4f' : (soon ? '#ffb020' : z.color), weight: hot ? 2 : 1.2,
-      fillOpacity: hot ? 0.18 : (soon ? 0.1 : 0.04), dashArray: hot ? null : (z.kind === 'ring' ? '2,6' : '6,5'),
+      color: hot ? '#ff3b30' : (soon ? '#ffae00' : '#edeff2'), weight: hot ? 1.6 : 1,
+      opacity: hot || soon ? 0.9 : 0.35, fillOpacity: hot ? 0.12 : (soon ? 0.06 : 0.02),
+      dashArray: hot ? null : (z.kind === 'ring' ? '2,6' : '6,5'),
     }).addTo(zoneLayer).bindTooltip(`${esc(z.name)} · ${esc(z.alt)}${hot ? ' · ACTIVE' : (soon ? ' · ACTIVE LATER TODAY' : '')}`,
       {sticky: true});
   }
@@ -165,34 +183,33 @@ function svgShape(a, colour) {
   let out = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${sh.viewBox}" width="${w}" height="${h}">`
     + (sh.transform ? `<g transform="${sh.transform}">` : '<g>');
   for (const d of [].concat(sh.path || []))
-    out += `<path paint-order="stroke" fill="${colour}" stroke="#05080c" stroke-width="${2 * sw}" d="${d}"/>`;
+    out += `<path paint-order="stroke" fill="${colour}" stroke="#050607" stroke-width="${2 * sw}" d="${d}"/>`;
   for (const d of [].concat(sh.accent || []))
-    out += `<path fill="none" stroke="#05080c" stroke-opacity="0.55" stroke-width="${0.6 * (sh.accentMult || 1) * sw}" d="${d}"/>`;
+    out += `<path fill="none" stroke="#050607" stroke-opacity="0.55" stroke-width="${0.6 * (sh.accentMult || 1) * sw}" d="${d}"/>`;
   return {html: out + '</g></svg>', w, h, noRotate: !!sh.noRotate};
 }
 function markerIcon(a) {
   const sel = S.selected === a.hex;
-  const colour = sel ? '#3cc8f4' : colourFor(a), rot = a.track_deg || 0, built = svgShape(a, colour);
-  const glow = sel ? 'filter:drop-shadow(0 0 5px rgba(60,200,244,.9));' : '';
+  const colour = sel ? SELECTED : colourFor(a), rot = a.track_deg || 0, built = svgShape(a, colour);
   if (built) {
     const box = Math.ceil(Math.max(built.w, built.h));
     return L.divIcon({className: '', iconSize: [box, box], iconAnchor: [box / 2, box / 2],
       html: `<div style="width:${box}px;height:${box}px;display:flex;align-items:center;`
-        + `justify-content:center;${glow}transform:rotate(${built.noRotate ? 0 : rot}deg)">${built.html}</div>`});
+        + `justify-content:center;transform:rotate(${built.noRotate ? 0 : rot}deg)">${built.html}</div>`});
   }
   return L.divIcon({className: '', iconSize: [20, 20], iconAnchor: [10, 10],
-    html: `<svg viewBox="0 0 24 24" width="20" height="20" style="color:${colour};${glow}transform:rotate(${rot}deg)">`
+    html: `<svg viewBox="0 0 24 24" width="20" height="20" style="color:${colour};transform:rotate(${rot}deg)">`
       + '<use href="#i-traffic"/></svg>'});
 }
-// ATC-style data block: callsign, then altitude (hundreds of feet) and ground speed.
+// Data block beside a marker: callsign, then altitude (hundreds of feet) and ground speed.
 function dataBlock(a) {
-  const sel = S.selected === a.hex;
-  return `<span class="dbk ${sel ? 'sel' : ''}" style="--rc:${colourFor(a)}">${esc(name(a))}`
+  const c = S.selected === a.hex ? SELECTED : colourFor(a);
+  return `<span class="dbk" style="--rc:${c}">${esc(name(a))}`
     + `<br><span>${altBlock(a)}${vsArrow(a)} ${a.gs_kt != null ? Math.round(a.gs_kt) : ''}</span></span>`;
 }
 function trailStyle(a) {
-  const flagged = !!topRole(a);
-  return {color: colourFor(a), weight: flagged ? 2 : 1.2, opacity: flagged ? 0.7 : 0.25};
+  const flagged = !!topRole(a) || S.selected === a.hex;
+  return {color: S.selected === a.hex ? SELECTED : colourFor(a), weight: flagged ? 1.6 : 1, opacity: flagged ? 0.6 : 0.2};
 }
 function vectorFor(a) {
   if (!topRole(a) || !a.gs_kt || a.gs_kt < 60 || a.track_deg == null || a.on_ground) return null;
@@ -204,8 +221,8 @@ function popup(a) {
   const c = a.ctx || {};
   return `<div class="pp-h"><b>${esc(name(a))}</b><span>${esc(a.type || '')}${a.reg && a.reg !== name(a) ? ' · ' + esc(a.reg) : ''}</span></div>`
     + (c.where ? `<div class="pp-w">${esc(c.where)}</div>` : '')
-    + `<div class="pp-d">${fmtAlt(a)}${vsArrow(a)} · ${a.gs_kt != null ? Math.round(a.gs_kt) + ' KT' : ''}`
-    + `${a.track_deg != null ? ' · ' + pad2(Math.round(a.track_deg)).padStart(3, '0') + '°' : ''}</div>`;
+    + `<div class="pp-d">${fmtAlt(a)}${vsArrow(a)} · ${a.gs_kt != null ? Math.round(a.gs_kt) + ' kt' : ''}`
+    + `${a.track_deg != null ? ' · ' + String(Math.round(a.track_deg)).padStart(3, '0') + '°' : ''}</div>`;
 }
 const markers = {}, trails = {}, vectors = {};
 let lastAll = [];
@@ -215,6 +232,7 @@ function refreshIcons() {
     if (!m) continue;
     m.setIcon(markerIcon(a));
     if (m.getTooltip()) m.setTooltipContent(dataBlock(a));
+    if (trails[a.hex]) trails[a.hex].setStyle(trailStyle(a));
   }
 }
 function drawAircraft(rows) {
@@ -230,7 +248,7 @@ function drawAircraft(rows) {
     } else {
       m = markers[a.hex] = L.marker([a.lat, a.lon], {icon: markerIcon(a), zIndexOffset: flagged ? 1000 : 0})
         .addTo(map).bindPopup(popup(a), {closeButton: false, offset: [0, -6]});
-      m.on('click', () => select(a.hex, {scroll: true}));
+      m.on('click', () => select(a.hex));
     }
     if (flagged && !m.getTooltip()) {
       m.bindTooltip(dataBlock(a), {permanent: true, direction: 'right', offset: [12, 0], className: 'dblk'});
@@ -246,7 +264,7 @@ function drawAircraft(rows) {
     } else if (trails[a.hex]) { map.removeLayer(trails[a.hex]); delete trails[a.hex]; }
     const vec = vectorFor(a);
     if (vec) {
-      const st = {color: colourFor(a), weight: 1.4, opacity: 0.85, dashArray: '2,5', interactive: false};
+      const st = {color: colourFor(a), weight: 1.2, opacity: 0.8, dashArray: '2,5', interactive: false};
       if (vectors[a.hex]) vectors[a.hex].setLatLngs(vec).setStyle(st);
       else vectors[a.hex] = L.polyline(vec, st).addTo(map);
     } else if (vectors[a.hex]) { map.removeLayer(vectors[a.hex]); delete vectors[a.hex]; }
@@ -269,91 +287,117 @@ function interestRows(d) {
   const rank = a => (topRole(a) === 'emergency' ? 0 : a.in_zone ? 1 : a.military ? 2 : 3);
   return out.sort((x, y) => rank(x) - rank(y) || (x.dist_nm || 999) - (y.dist_nm || 999));
 }
-function statusInfo(a) {
+// What it is doing, in words: "Inbound YBCG, about 6 min, closing 240 kt".
+function statusWords(a) {
   const st = (a.ctx || {}).status || '', H = ATC.icao;
-  if (st === 'inbound') return {cls: 'in', tag: 'INBOUND', txt: [H, a.eta_sec ? `ETA ${Math.max(1, Math.round(a.eta_sec / 60))} MIN` : '',
-    a.closing_kt ? `closing ${Math.round(a.closing_kt)} kt` : ''].filter(Boolean).join(' · ')};
-  if (st === 'outbound') return {cls: 'out', tag: 'OUTBOUND', txt: `from ${H}` + (a.closing_kt ? ` · opening ${Math.round(-a.closing_kt)} kt` : '')};
-  if (st === 'crossing') return {cls: 'x', tag: 'TRANSIT', txt: a.dist_nm != null ? `${Math.round(a.dist_nm)} NM ${compass(a.bearing || 0)} of ${H}` : ''};
-  if (st === 'ground') return {cls: 'gnd', tag: 'ON GROUND', txt: ''};
-  if (st === 'slow') return {cls: 'gnd', tag: 'HOVER / SLOW', txt: ''};
-  return null;
+  if (st === 'inbound') return [`Inbound ${H}`, a.eta_sec ? `about ${Math.max(1, Math.round(a.eta_sec / 60))} min` : '',
+    a.closing_kt ? `closing ${Math.round(a.closing_kt)} kt` : ''].filter(Boolean).join(', ');
+  if (st === 'outbound') return `Outbound from ${H}` + (a.closing_kt ? `, opening ${Math.round(-a.closing_kt)} kt` : '');
+  if (st === 'crossing') return 'Transiting';
+  if (st === 'ground') return 'On the ground';
+  if (st === 'slow') return 'Hovering or slow';
+  return '';
+}
+function roleWord(a) {
+  const emg = EMERG_SQ[a.squawk];
+  if (emg) return `<span class="role c-emerg">${emg}</span>`;
+  const r = ROLE[topRole(a)];
+  return r ? `<span class="role ${r.cls}">${r.word}</span>` : '';
+}
+function heardLine(a) {
+  const h = a.heard;
+  if (!h) return '';
+  return `<div class="ac-3"><span class="k">Heard</span>${hhmm(h.at)} on <span title="${esc(station(h.icao).name)}">${esc(stn(h.icao))}</span>: <q>${esc(clean(h.text))}</q></div>`;
+}
+function acRow(a) {
+  const c = a.ctx || {};
+  const where = [c.where || 'Position unknown', statusWords(a)].filter(Boolean).join(' · ');
+  return `<li class="ac" data-hex="${esc(a.hex)}"><div class="ac-1">`
+    + `<span class="cs ${S.selected === a.hex ? '' : clsFor(a)}" ${S.selected === a.hex ? `style="color:${SELECTED}"` : ''}>${esc(name(a))}</span>`
+    + `<span class="ty">${esc(a.type || '')}</span>${roleWord(a)}`
+    + `<span class="alt">${fmtAlt(a)}${vsArrow(a)}</span></div>`
+    + `<div class="ac-2">${esc(where)}</div>${heardLine(a)}</li>`;
 }
 // Timeline entries arrive with an emoji marker (they are shared with Discord);
-// map each to a short label and a colour.
+// each becomes a short word here.
 const TL = {
-  '📡': ['TRACK', 'k-trk'], '🔇': ['LOST', 'k-lost'], '🎯': ['ZONE IN', 'k-zone'], '↗': ['ZONE OUT', 'k-exit'],
-  '⏱': ['PREDICT', 'k-pred'], '🛬': ['ARRIVAL', 'k-arr'], '🛫': ['DEPART', 'k-dep'], '🚨': ['EMERG', 'k-emg'],
-  '🧭': ['STATUS', 'k-stat'], '📻': ['RADIO', 'k-radio'], '📍': ['POSITION', 'k-trk'],
+  '📡': 'Tracked', '🔇': 'Lost', '🎯': 'Zone in', '↗': 'Zone out', '⏱': 'Predict', '🛬': 'Arrival',
+  '🛫': 'Departure', '🚨': 'Emergency', '🧭': 'Status', '📻': 'Radio', '📍': 'Position',
 };
 function timelineHtml(a) {
   const items = S.timeline[a.hex];
-  if (items == null) return '<div class="empty">Loading sortie log</div>';
-  if (!items.length) return '<div class="empty">Nothing logged for this sortie yet.</div>';
+  if (items == null) return '<p class="tl-empty">Loading…</p>';
+  if (!items.length) return '<p class="tl-empty">Nothing logged for this sortie yet.</p>';
   return '<ol class="tl">' + items.map(i => {
-    const [k, cls] = TL[(i.icon || '').replace(/️/g, '')] || ['EVENT', ''];
-    return `<li class="${cls}"><time>${hhmm(i.at)}</time><span class="k">${k}</span><span class="v">${esc(clean(i.text))}</span></li>`;
+    const icon = (i.icon || '').replace(/️/g, '');
+    return `<li class="${icon === '🚨' ? 'emg' : ''}"><time>${hhmm(i.at)}</time><span class="k">${TL[icon] || 'Event'}</span>`
+      + `<span class="v">${esc(clean(i.text))}</span></li>`;
   }).join('') + '</ol>';
 }
-function strip(a) {
-  const c = a.ctx || {}, sel = S.selected === a.hex, role = ROLE[topRole(a)], st = statusInfo(a), h = a.heard;
-  const emg = EMERG_SQ[a.squawk];
-  // Operator / classification line ("ADF · TROJAN · C130"), or the type name.
+function detail(a) {
+  const c = a.ctx || {}, emg = EMERG_SQ[a.squawk];
   const op = clean(a.title || a.desc || '');
-  const cells = [
-    ['ALT', `${fmtAlt(a)}${vsArrow(a) ? `<small>${vsArrow(a)}</small>` : ''}`],
-    ['GS', a.gs_kt != null ? `${Math.round(a.gs_kt)}<small>KT</small>` : '—'],
-    ['TRK', a.track_deg != null ? `${String(Math.round(a.track_deg)).padStart(3, '0')}°` : '—'],
-    emg ? ['SQUAWK', `${esc(a.squawk)}`, 'emg']
-      : ['RNG', a.dist_nm != null ? `${Math.round(a.dist_nm)}<small>${a.bearing != null ? compass(a.bearing) : ''}</small>` : '—'],
+  const nums = [
+    ['Altitude', `${fmtAlt(a).replace(' ft', '<small>FT</small>')}${vsArrow(a)}`],
+    ['Speed', a.gs_kt != null ? `${Math.round(a.gs_kt)}<small>KT</small>` : '—'],
+    ['Track', a.track_deg != null ? `${String(Math.round(a.track_deg)).padStart(3, '0')}°` : '—'],
+    emg ? ['Squawk', esc(a.squawk), 'emg']
+      : ['Range', a.dist_nm != null ? `${Math.round(a.dist_nm)}<small>NM ${a.bearing != null ? compass(a.bearing) : ''}</small>` : '—'],
   ];
-  const zones = (a.zone_names || []).map(z => `<span class="zt">${esc(z)}</span>`).join('');
-  let more = '';
-  if (sel) {
-    more = `<div class="more">${timelineHtml(a)}`
-      + (a.reasons ? `<p class="why">Flagged because: ${esc(clean(a.reasons))}${a.last_seen ? ` · last contact ${ago(a.last_seen)}` : ''}</p>` : '')
-      + `<div class="acts"><button class="btn" data-act="centre" data-hex="${esc(a.hex)}">${svg('target')}Show on map</button>`
-      + `<a class="btn" href="${esc(a.url)}" target="_blank" rel="noopener">${svg('ext')}ADS-B Exchange</a></div></div>`;
-  }
-  return `<article class="strip ${sel ? 'sel' : ''}" data-hex="${esc(a.hex)}" style="--rc:${role ? role.c : CIVIL}">
-    <div class="strip-band"></div><div class="strip-body">
-    <header class="strip-head"><span class="cs">${esc(name(a))}</span><span class="ty">${esc(a.type || '')}</span>`
-    + (a.reg && a.reg !== name(a) ? `<span class="rg">${esc(a.reg)}</span>` : '')
-    + `<span class="sp"></span>${emg ? `<span class="rtag" style="--rc:#ff4d4f">${emg}</span>` : ''}`
-    + (role ? `<span class="rtag">${role.tag}</span>` : '') + `</header>`
-    + (op && op !== a.type ? `<div class="op">${esc(op)}</div>` : '')
-    + `<div class="pos">${esc(c.where || 'Position unknown')}</div>`
-    + `<dl class="data">${cells.map(([k, v, cls]) => `<div class="${cls || ''}"><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`
-    + (st ? `<div class="stat"><span class="stag ${st.cls}">${st.tag}</span><span>${esc(st.txt)}</span></div>` : '')
-    + (c.next_where ? `<div class="kv"><span>+3 min</span><span>${esc(c.next_where)}</span></div>` : '')
-    + (zones ? `<div class="kv"><span>Inside</span><span>${zones}</span></div>` : '')
-    + (h ? `<div class="kv"><span>Radio</span><span>${hhmm(h.at)} ${esc(stn(h.icao))} <span class="q">“${esc(clean(h.text))}”</span></span></div>` : '')
-    + more + '</div></article>';
+  const kv = [];
+  const st = statusWords(a);
+  if (st) kv.push(['Doing', esc(st)]);
+  if (c.next_where) kv.push(['In 3 min', esc(c.next_where)]);
+  if ((a.zone_names || []).length) kv.push(['Inside', `<b>${a.zone_names.map(esc).join(', ')}</b>`]);
+  if (a.heard) kv.push(['Heard', `${hhmm(a.heard.at)} on ${esc(stn(a.heard.icao))}: <q>${esc(clean(a.heard.text))}</q>`]);
+  return `<section class="det" aria-label="${esc(name(a))}, selected">`
+    + `<div class="det-h"><div><p class="det-t">${esc(name(a))}<small>${esc(op && op !== a.type ? op : (a.type || ''))}`
+    + `${a.reg && a.reg !== name(a) ? ' · ' + esc(a.reg) : ''}</small></p>`
+    + `<p class="det-w">${roleWord(a)}${esc(c.where || 'Position unknown')}</p></div>`
+    + `<button class="ibtn" data-act="close" aria-label="Close">${svg('x')}</button></div>`
+    + `<dl class="nums">${nums.map(([k, v, cls]) => `<div class="${cls || ''}"><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`
+    + (kv.length ? `<div class="det-kv">${kv.map(([k, v]) => `<div class="kv"><span class="k">${k}</span><span>${v}</span></div>`).join('')}</div>` : '')
+    + `<p class="sub">Sortie log</p>${timelineHtml(a)}`
+    + (a.reasons ? `<p class="why">Flagged because ${esc(clean(a.reasons))}${a.last_seen ? `. Last contact ${ago(a.last_seen)}.` : ''}</p>` : '')
+    + `<div class="acts"><button class="btn primary" data-act="centre" data-hex="${esc(a.hex)}">Show on map</button>`
+    + `<a class="btn" href="${esc(a.url)}" target="_blank" rel="noopener">ADS-B Exchange</a></div></section>`;
+}
+function renderSky(d, rows) {
+  const total = (d.all || []).length;
+  const mil = rows.filter(a => a.military).length;
+  const emg = rows.filter(a => topRole(a) === 'emergency' || EMERG_SQ[a.squawk]).length;
+  const zone = rows.filter(a => a.in_zone).length;
+  const head = emg ? `${plural(emg, 'aircraft', 'aircraft')} squawking emergency`
+    : rows.length ? `${plural(rows.length, 'aircraft', 'aircraft')} of interest` : 'Nothing of interest in range';
+  const lead = rows[0];
+  const detailText = lead ? `${name(lead)}${lead.type ? ' (' + lead.type + ')' : ''}: ${[(lead.ctx || {}).where, statusWords(lead)].filter(Boolean).join(', ')}.`
+    : 'No military, emergency or watched aircraft. Everything in range is listed below.';
+  $('sky').innerHTML = `<p class="sky-h">${esc(head)}</p><p class="sky-d">${esc(detailText)}</p>`
+    + `<p class="sky-c lbl"><span>Military <b>${mil}</b></span><span>In zones <b>${zone}</b></span><span>Tracked <b>${total}</b></span></p>`;
 }
 function renderTraffic() {
   const d = S.board;
   if (!d) return;
   const rows = interestRows(d);
+  renderSky(d, rows);
   $('cntTraffic').textContent = rows.length || '';
-  $('intCount').textContent = rows.length ? `${rows.length} TRACKED` : '';
-  $('interest').innerHTML = rows.length ? rows.map(strip).join('')
-    : '<div class="empty">No military or flagged traffic in range.</div>';
-  // A civil aircraft picked from the table or the map gets its own strip on top.
-  const sel = S.selected && !rows.some(a => a.hex === S.selected) && (d.all || []).find(a => a.hex === S.selected);
-  $('selWrap').innerHTML = sel ? `<div class="sec-h"><span>Selected</span></div>${strip(sel)}` : '';
+  $('intCount').textContent = rows.length || '';
+  $('interest').innerHTML = rows.length ? rows.map(acRow).join('') : '';
+  const sel = S.selected && (rows.find(a => a.hex === S.selected) || (d.all || []).find(a => a.hex === S.selected));
+  $('selWrap').innerHTML = sel ? detail(sel) : '';
 
   const f = ($('acFilter').value || '').trim().toUpperCase();
   const all = (d.all || []).filter(a => !f || [a.ident, a.reg, a.type, a.hex].some(x => (x || '').toUpperCase().includes(f)))
     .sort((x, y) => (x.dist_nm || 999) - (y.dist_nm || 999));
-  $('allCount').textContent = `${(d.all || []).length} AIRBORNE`;
+  $('allCount').textContent = (d.all || []).length;
   $('all').innerHTML = all.length ? `<table class="tbl"><thead><tr><th>Callsign</th><th>Type</th><th class="n">Alt</th>`
     + `<th class="n">GS</th><th>Position</th></tr></thead><tbody>` + all.slice(0, 200).map(a => {
       const c = a.ctx || {};
       return `<tr data-hex="${esc(a.hex)}" class="${S.selected === a.hex ? 'sel' : ''}">`
-        + `<td class="c" style="--rc:${topRole(a) ? colourFor(a) : 'transparent'}"><i></i>${esc(name(a))}</td>`
-        + `<td class="t">${esc(a.type || '')}</td><td class="n">${fmtAlt(a)}${vsArrow(a)}</td>`
+        + `<td class="c ${clsFor(a)}">${esc(name(a))}</td>`
+        + `<td class="t">${esc(a.type || '')}</td><td class="n">${fmtAlt(a).replace(' ft', '')}${vsArrow(a)}</td>`
         + `<td class="n">${a.gs_kt != null ? Math.round(a.gs_kt) : ''}</td><td class="p">${esc(c.where_short || '')}</td></tr>`;
-    }).join('') + '</tbody></table>' : '<div class="empty">Nothing airborne in range.</div>';
+    }).join('') + '</tbody></table>' : `<p class="empty">${f ? 'Nothing matches.' : 'Nothing airborne in range.'}</p>`;
 }
 $('acFilter').addEventListener('input', renderTraffic);
 
@@ -361,7 +405,7 @@ function select(hex, opts) {
   opts = opts || {};
   S.selected = hex;
   history.replaceState(null, '', '#hex=' + hex);
-  if (opts.tab) setTab('traffic');
+  if (S.tab !== 'traffic' && !(opts.map && mobile())) setTab('traffic');
   refreshIcons(); renderTraffic(); loadTimeline(hex);
   const m = markers[hex];
   if (opts.map && m) {
@@ -369,10 +413,7 @@ function select(hex, opts) {
     map.setView(m.getLatLng(), Math.max(map.getZoom(), 11));
     m.openPopup();
   }
-  if (opts.scroll) requestAnimationFrame(() => {
-    const el = document.querySelector(`.strip[data-hex="${CSS.escape(hex)}"]`);
-    if (el) el.scrollIntoView({block: 'nearest', behavior: 'smooth'});
-  });
+  if (!opts.map || !mobile()) $('pane-traffic').scrollTo({top: 0, behavior: 'smooth'});
 }
 function deselect() {
   S.selected = null;
@@ -386,26 +427,22 @@ async function loadTimeline(hex) {
 }
 document.addEventListener('click', e => {
   const act = e.target.closest('[data-act]');
-  if (act) { if (act.dataset.act === 'centre') select(act.dataset.hex, {map: true}); return; }
-  if (e.target.closest('a')) return;
-  const el = e.target.closest('[data-hex]');
-  if (!el || !el.dataset.hex) return;
-  const hex = el.dataset.hex;
-  if (el.classList.contains('strip')) {
-    // Tapping the header of the open strip closes it; anywhere else in it is reading.
-    if (S.selected === hex) { if (e.target.closest('.strip-head')) deselect(); return; }
-    select(hex, {map: !mobile()});
+  if (act) {
+    if (act.dataset.act === 'centre') select(act.dataset.hex, {map: true});
+    else if (act.dataset.act === 'close') deselect();
     return;
   }
-  // From the table, the radio log, alerts or the zone board.
-  select(hex, {tab: true, map: !mobile(), scroll: true});
+  if (e.target.closest('a') || e.target.closest('.det')) return;
+  const el = e.target.closest('[data-hex]');
+  if (!el || !el.dataset.hex) return;
+  select(el.dataset.hex, {map: !mobile()});
 });
 
 // A notification tapped while the app is open navigates the existing window
 // to ./#hex=… — a same-page hash change, not a reload — so follow it here.
 window.addEventListener('hashchange', () => {
   const m = /hex=([0-9a-f~]+)/i.exec(location.hash);
-  if (m && m[1].toLowerCase() !== S.selected) select(m[1].toLowerCase(), {tab: true, map: true, scroll: true});
+  if (m && m[1].toLowerCase() !== S.selected) select(m[1].toLowerCase(), {map: !mobile()});
 });
 
 let deepLinked = false;
@@ -416,36 +453,56 @@ async function tickTraffic() {
     drawAircraft(d.all || []);
     renderTraffic();
     renderZones();
-    $('dot').className = 'dot live';
     const n = interestRows(d).length;
-    $('status').textContent = `LIVE · ${d.tracks} TGT${n ? ` · ${n} FLAGGED` : ''}`;
+    $('status').className = 'hstat';
+    $('status').innerHTML = `<b>Live</b> · ${d.tracks} tracks${n ? ` · ${n} of interest` : ''}`;
     if (!deepLinked) {
       deepLinked = true;
       const m = /hex=([0-9a-f~]+)/i.exec(location.hash);
-      if (m) select(m[1].toLowerCase(), {tab: true, map: true, scroll: true});
+      if (m) select(m[1].toLowerCase(), {map: !mobile()});
     }
     if (S.selected && Math.random() < 0.25) loadTimeline(S.selected);
   } catch (e) {
-    $('dot').className = 'dot bad';
-    $('status').textContent = e.message.toUpperCase();
+    $('status').className = 'hstat bad';
+    $('status').innerHTML = `<b>No data</b> · ${esc(e.message)}`;
   }
 }
 
 /* ----------------------------------------------------------------- radio */
-const STATIONS = [];
+const stationOn = icao => !S.stationsOff.has(icao);
+function saveStations() { localStorage.setItem('atc.stations.off', JSON.stringify([...S.stationsOff])); }
 function renderStations() {
-  $('stations').innerHTML = ['ALL'].concat(STATIONS).map(s =>
-    `<button class="chip ${(s === 'ALL' ? S.stations.size === 0 : S.stations.has(s)) ? 'on' : ''}" data-st="${esc(s)}">`
-    + `${s === 'ALL' ? 'ALL' : esc(stn(s))}</button>`).join('');
+  const on = STATIONS.filter(s => stationOn(s.icao));
+  $('stnLbl').textContent = on.length === STATIONS.length ? `All stations`
+    : on.length === 0 ? 'No stations' : on.length <= 2 ? on.map(s => s.code).join(', ') : `${on.length} of ${STATIONS.length} stations`;
+  $('stnMenu').innerHTML = STATIONS.map(s =>
+    `<button class="opt" role="menuitemcheckbox" aria-checked="${stationOn(s.icao)}" data-st="${esc(s.icao)}">`
+    + `<span class="box"></span><span class="code">${esc(s.code)}</span><span class="nm">${esc(s.name)}</span></button>`).join('')
+    + '<div class="foot"><button class="linkbtn" data-st-all="1">Show all</button><button class="linkbtn" data-st-all="0">Hide all</button></div>';
 }
-$('stations').addEventListener('click', e => {
-  const b = e.target.closest('[data-st]');
-  if (!b) return;
-  const st = b.dataset.st;
-  if (st === 'ALL') S.stations.clear();
-  else if (S.stations.has(st)) S.stations.delete(st); else S.stations.add(st);
-  renderStations(); renderNotes();
+function openStations(open) {
+  $('stnMenu').classList.toggle('hidden', !open);
+  $('stnBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+$('stnBtn').addEventListener('click', e => { e.stopPropagation(); openStations($('stnMenu').classList.contains('hidden')); });
+$('stnMenu').addEventListener('click', e => {
+  e.stopPropagation();
+  const b = e.target.closest('[data-st]'), all = e.target.closest('[data-st-all]');
+  if (b) { const st = b.dataset.st; if (S.stationsOff.has(st)) S.stationsOff.delete(st); else S.stationsOff.add(st); }
+  else if (all) { if (all.dataset.stAll === '1') S.stationsOff.clear(); else STATIONS.forEach(s => S.stationsOff.add(s.icao)); }
+  else return;
+  saveStations(); renderStations(); renderNotes();
 });
+document.addEventListener('click', e => { if (!e.target.closest('#stnDD')) openStations(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') openStations(false); });
+async function loadStations() {
+  try {
+    const list = await api('api/stations');
+    if (Array.isArray(list) && list.length) STATIONS = list;
+  } catch (e) {}
+  renderStations(); renderNotes();
+}
+
 $('tierSeg').addEventListener('click', e => {
   const b = e.target.closest('[data-tier]');
   if (!b) return;
@@ -457,63 +514,57 @@ $('radioSearch').addEventListener('input', e => { S.search = e.target.value.trim
 let seenNoteKeys = new Set();
 function renderNotes() {
   const q = S.search.toLowerCase();
-  const rows = S.notes.filter(n => (S.stations.size === 0 || S.stations.has(n.icao))
+  const rows = S.notes.filter(n => stationOn(n.icao)
     && (!S.flaggedOnly || n.tier >= 1 || (n.military || []).length || (n.callsigns || []).some(c => c.hex))
     && (!q || (n.text || '').toLowerCase().includes(q) || (n.callsigns || []).some(c => c.callsign.toLowerCase().includes(q))));
   const el = $('notes');
-  if (!rows.length) { el.innerHTML = `<div class="empty">${S.notes.length ? 'No calls match.' : 'No radio calls yet.'}</div>`; return; }
+  if (!rows.length) {
+    const why = !S.notes.length ? 'No radio calls yet.'
+      : STATIONS.every(s => !stationOn(s.icao)) ? 'Every station is hidden. Choose some from Stations.' : 'No calls match.';
+    el.innerHTML = `<li class="empty">${why}</li>`;
+    return;
+  }
   const hl = q ? new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'ig') : null;
   el.innerHTML = rows.slice(0, 200).map(n => {
     const key = n.at + n.icao;
     const fresh = seenNoteKeys.size && !seenNoteKeys.has(key);
     const mil = (n.military || []).length;
-    const cls = n.tier >= 2 ? 't2' : (n.tier >= 1 ? 't1' : (mil ? 'mil' : ''));
     let tx = esc(clean(n.text));
     if (hl) tx = tx.replace(hl, m => `<mark>${m}</mark>`);
-    const chips = (n.callsigns || []).map(c => c.hex
-      ? `<button class="csb ln" data-hex="${esc(c.hex)}">${esc(c.callsign)}${svg('link')}</button>`
-      : `<span class="csb">${esc(c.callsign)}</span>`).join('');
-    return `<div class="tx ${cls} ${fresh ? 'fresh' : ''}"><div class="tx-m"><time>${hhmm(n.at, true)}</time>`
-      + `<span class="stn">${esc(stn(n.icao))}</span>`
-      + (mil ? `<span class="mtag">MIL · ${esc(n.military.map(clean).join(', '))}</span>` : '')
-      + (n.tier >= 2 ? '<span class="mtag" style="color:var(--red)">EMERGENCY TERM</span>' : '')
-      + `</div><div class="tx-t">${tx}</div>${chips ? `<div class="tx-c">${chips}</div>` : ''}</div>`;
+    const calls = (n.callsigns || []).map(c => c.hex
+      ? `<button data-hex="${esc(c.hex)}" title="Show on traffic">${esc(c.callsign)}</button>`
+      : `<span>${esc(c.callsign)}</span>`).join('');
+    const s = station(n.icao);
+    return `<li class="tx ${fresh ? 'fresh' : ''}"><div class="tx-m"><time>${hhmm(n.at, true)}</time>`
+      + `<span class="stn" title="${esc(s.name)}">${esc(s.code)}</span>`
+      + (n.tier >= 2 ? '<span class="c-emerg">Emergency term</span>' : (n.tier >= 1 ? '<span class="c-mil">Flagged</span>' : ''))
+      + (mil ? `<span class="c-mil">Military · ${esc(n.military.map(clean).join(', '))}</span>` : '')
+      + `</div><div class="tx-t">${tx}</div>${calls ? `<div class="tx-c">${calls}</div>` : ''}</li>`;
   }).join('');
   seenNoteKeys = new Set(S.notes.map(n => n.at + n.icao));
 }
 async function tickNotes() {
   try {
     S.notes = await api('api/notes?limit=300');
-    let changed = false;
-    for (const n of S.notes) if (n.icao && !STATIONS.includes(n.icao)) { STATIONS.push(n.icao); changed = true; }
-    if (changed) { STATIONS.sort(); renderStations(); }
+    // A station the list doesn't know yet (added since load): show it too.
+    let added = false;
+    for (const n of S.notes) if (n.icao && !STATIONS.some(s => s.icao === n.icao)) { STATIONS.push(station(n.icao)); added = true; }
+    if (added) renderStations();
     renderNotes();
   } catch (e) {}
 }
 
 /* ---------------------------------------------------------------- alerts */
-const CAT = {emergency: 'EMERG', military: 'MIL', restricted: 'RESTR', airspace: 'AIRSPACE', radio: 'RADIO', test: 'TEST'};
-const CAT_LABEL = {emergency: 'Emergency', military: 'Military', restricted: 'Restricted areas', airspace: 'Airspace', radio: 'Radio'};
-function renderAlertCats() {
-  $('alertCats').innerHTML = ['all'].concat(Object.keys(CAT_LABEL)).map(c =>
-    `<button class="chip ${(c === 'all' ? S.alertCats.size === 0 : S.alertCats.has(c)) ? 'on' : ''}" data-cat="${c}">`
-    + `${c === 'all' ? 'ALL' : CAT[c]}</button>`).join('');
-}
-$('alertCats').addEventListener('click', e => {
-  const b = e.target.closest('[data-cat]');
-  if (!b) return;
-  const c = b.dataset.cat;
-  if (c === 'all') S.alertCats.clear(); else if (S.alertCats.has(c)) S.alertCats.delete(c); else S.alertCats.add(c);
-  renderAlertCats(); renderAlerts();
-});
-const alertRow = (a, fresh) => `<div class="ev l${a.level} ${fresh ? 'fresh' : ''}" ${a.hex ? `data-hex="${esc(a.hex)}"` : ''}>`
-  + `<span class="cat cat-${esc(a.category)}">${CAT[a.category] || esc(a.category).toUpperCase()}</span>`
-  + `<div><div class="ev-t">${esc(clean(a.title))}</div>${a.body ? `<div class="ev-b">${esc(clean(a.body))}</div>` : ''}</div>`
-  + `<time>${hhmm(a.at)}</time></div>`;
+const CAT_LABEL = {emergency: 'Emergency', military: 'Military', restricted: 'Restricted area', airspace: 'Airspace', radio: 'Radio', test: 'Test'};
+$('alertCat').addEventListener('change', e => { S.alertCat = e.target.value; renderAlerts(); });
+const alertRow = (a, fresh) => `<li class="ev l${a.level} ${fresh ? 'fresh' : ''}" ${a.hex ? `data-hex="${esc(a.hex)}"` : ''}>`
+  + `<span class="lbl cat-${esc(a.category)}">${esc(CAT_LABEL[a.category] || a.category)}</span><time>${hhmm(a.at)}</time>`
+  + `<div class="ev-t">${esc(clean(a.title))}</div>${a.body ? `<div class="ev-b">${esc(clean(a.body))}</div>` : ''}</li>`;
 function renderAlerts(freshIds) {
-  const rows = S.alerts.filter(a => S.alertCats.size === 0 || S.alertCats.has(a.category));
+  const rows = S.alerts.filter(a => !S.alertCat || a.category === S.alertCat);
   $('alerts').innerHTML = rows.length ? rows.slice(0, 200).map(a => alertRow(a, freshIds && freshIds.has(a.id))).join('')
-    : '<div class="empty">No alerts yet. Emergencies, military traffic, restricted-area NOTAMs and flagged radio calls are listed here.</div>';
+    : `<li class="empty">${S.alerts.length ? 'Nothing in this category yet.'
+      : 'No alerts yet. Emergencies, military traffic, restricted-area NOTAMs and flagged radio calls are listed here.'}</li>`;
 }
 async function tickAlerts() {
   try {
@@ -543,9 +594,9 @@ let toastTimer = null;
 function toast(item) {
   const el = $('toast');
   el.className = 'toast l' + item.level;
-  el.innerHTML = `<span class="cat cat-${esc(item.category)}">${CAT[item.category] || ''}</span>`
-    + `<div><div class="ev-t">${esc(clean(item.title))}</div>${item.body ? `<div class="ev-b">${esc(clean(item.body.split('\n')[0]))}</div>` : ''}</div>`;
-  el.onclick = () => { el.classList.add('hidden'); if (item.hex) select(item.hex, {tab: true, map: !mobile(), scroll: true}); else setTab('alerts'); };
+  el.innerHTML = `<span class="lbl cat-${esc(item.category)}">${esc(CAT_LABEL[item.category] || '')}</span>`
+    + `<div class="ev-t">${esc(clean(item.title))}</div>${item.body ? `<div class="ev-b">${esc(clean(item.body.split('\n')[0]))}</div>` : ''}`;
+  el.onclick = () => { el.classList.add('hidden'); if (item.hex) select(item.hex, {map: !mobile()}); else setTab('alerts'); };
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), item.level >= 2 ? 15000 : 7000);
 }
@@ -580,7 +631,7 @@ function renderRA() {
   const r = S.ra, banner = $('raBanner');
   if (!r || !r.enabled) {
     banner.classList.add('hidden');
-    $('ra').innerHTML = '<div class="empty">Restricted-area watch is off (it needs NAIPS credentials).</div>';
+    $('ra').innerHTML = '<li class="empty">Restricted-area watch is off (it needs NAIPS credentials).</li>';
     $('raWins').innerHTML = ''; $('cntAirspace').textContent = '';
     return;
   }
@@ -588,30 +639,30 @@ function renderRA() {
   const activeRow = r.areas.find(a => a.active && a.until);
   const w0 = (r.windows || [])[0];
   if (r.state === 'active' || r.state === 'today') {
-    const cd = r.state === 'active' ? (activeRow ? `ENDS ${hhmm(activeRow.until)} · ${until(activeRow.until).toUpperCase()}` : 'ACTIVE')
-      : (w0 ? `STARTS ${until(w0.start).toUpperCase()}` : '');
+    const cd = r.state === 'active' ? (activeRow ? `Ends ${hhmm(activeRow.until)}, ${until(activeRow.until)}` : 'Active')
+      : (w0 ? `Starts ${until(w0.start)}` : '');
     banner.className = 'ann ' + r.state;
-    banner.innerHTML = `<span class="lamp"></span><span class="lbl">${esc(r.group || 'Restricted')}</span>`
+    banner.innerHTML = `<span class="lbl">${esc(r.group || 'Restricted')} · ${r.state === 'active' ? 'Active' : 'Active later today'}</span>`
       + `<span class="txt">${esc(clean(r.headline))}</span><span class="cd">${esc(cd)}</span>`;
     $('cntAirspace').textContent = r.state === 'active' ? 'ON' : '1';
     $('cntAirspace').className = r.state === 'active' ? 'alarm' : 'warn';
   } else { banner.className = 'ann hidden'; $('cntAirspace').textContent = ''; }
 
-  $('raSrc').textContent = `NAIPS${r.checked ? ' · ' + hhmm(r.checked) : ''} · ${r.watch_hours} H AHEAD`;
+  $('raSrc').textContent = `NAIPS${r.checked ? ' ' + hhmm(r.checked) : ''} · ${r.watch_hours} h ahead`;
   $('ra').innerHTML = r.areas.map(a => {
     const w = (r.windows || []).find(x => x.areas.includes(a.area));
     const soon = !a.active && w && w.start - now < 86400;
     const cls = !a.known ? 'unk' : (a.active ? 'on' : (soon ? 'soon' : 'off'));
-    const st = !a.known ? 'NO DATA' : a.active ? `ACTIVE<small>until ${hhmm(a.until)}</small>`
-      : soon ? `${esc(w.start_text.split(' ').pop())}–${esc(w.end_text)}<small>${until(w.start)}</small>` : 'INACTIVE';
+    const st = !a.known ? 'No data' : a.active ? `Active<small>until ${hhmm(a.until)}</small>`
+      : soon ? `${esc(w.start_text.split(' ').pop())}–${esc(w.end_text)}<small>${until(w.start)}</small>` : 'Inactive';
     const detail = a.active ? [a.limits, a.notam ? 'NOTAM ' + a.notam : ''].filter(Boolean).join(' · ')
       : (w ? [w.limits[a.area], w.notams.length ? 'NOTAM ' + w.notams.join(', ') : ''].filter(Boolean).join(' · ') : (a.conditional || ''));
-    return `<div class="ra-row ${cls}"><span class="lampd"></span><span class="ra-id">${esc(a.area)}</span>`
+    return `<li class="ra-row ${cls}"><span class="ra-id">${esc(a.area)}</span>`
       + `<span class="ra-nm">${esc(a.label || '')}${detail ? `<small>${esc(detail)}</small>` : ''}</span>`
-      + `<span class="ra-st">${st}</span></div>`;
+      + `<span class="ra-st">${st}</span></li>`;
   }).join('');
-  $('raWins').innerHTML = (r.windows || []).length ? '<div class="sec-h"><span>Scheduled activations</span></div>'
-    + r.windows.map(w => `<div class="win"><b>${esc(w.name)}</b><span class="cd">${until(w.start).toUpperCase()}</span>`
+  $('raWins').innerHTML = (r.windows || []).length ? '<h2 class="hd">Scheduled activations</h2>'
+    + r.windows.map(w => `<div class="win"><b>${esc(w.name)}</b><span class="cd">${until(w.start)}</span>`
       + `<span class="w">${esc(w.start_text)} – ${esc(w.end_text)}${w.notams.length ? ' · NOTAM ' + esc(w.notams.join(', ')) : ''}</span></div>`).join('') : '';
   drawZones();
 }
@@ -620,11 +671,11 @@ async function tickRA() { try { S.ra = await api('api/ra'); renderRA(); } catch 
 function renderZones() {
   const zones = (S.board && S.board.zones) || [];
   $('zones').innerHTML = zones.length ? zones.map(z => {
-    const occ = z.occupants.map(a => `<button class="csb ln" data-hex="${esc(a.hex)}">${esc(name(a))}</button>`).join('');
-    const inc = z.incoming.map(i => `<div class="inb" data-hex="${esc(i.hex)}">${esc(clean(i.label))} inbound, ~${Math.max(1, Math.round((i.eta_sec || 0) / 60))} min</div>`).join('');
-    return `<div class="zn" style="--zc:${esc(z.color)}"><span class="sw"></span><span class="nm">${esc(z.name)}</span>`
-      + `<span class="al">${esc(z.alt)}</span><div class="oc">${occ || inc ? occ + inc : 'Clear'}</div></div>`;
-  }).join('') : '<div class="empty">No zones enabled.</div>';
+    const occ = z.occupants.map(a => `<button data-hex="${esc(a.hex)}">${esc(name(a))}</button>`).join('');
+    const inc = z.incoming.map(i => `<div class="inb" data-hex="${esc(i.hex)}">${esc(clean(i.label))} inbound, about ${Math.max(1, Math.round((i.eta_sec || 0) / 60))} min</div>`).join('');
+    return `<li class="zn"><span class="nm">${esc(z.name)}</span><span class="al">${esc(z.alt)}</span>`
+      + `<div class="oc">${occ || inc ? occ + inc : 'Clear'}</div></li>`;
+  }).join('') : '<li class="empty">No zones enabled.</li>';
 }
 
 /* --------------------------------------------------------- notifications */
@@ -653,9 +704,8 @@ async function openSheet() {
   const subscribed = !!(sub && mine && mine.subscribed);
   const chosen = new Set((subscribed ? mine.categories : (PUSH && PUSH.defaults)) || []);
   $('pushCats').innerHTML = PUSH ? Object.entries(PUSH.categories).map(([k, v]) =>
-    `<label class="sw-row"><span class="cat cat-${esc(k)}" style="width:74px">${CAT[k] || esc(k)}</span>`
-    + `<span class="t"><b>${esc(CAT_LABEL[k] || k)}</b><span>${esc(clean(v).replace(/^[^—]*—\s*/, ''))}</span></span>`
-    + `<input type="checkbox" value="${esc(k)}" ${chosen.has(k) ? 'checked' : ''}><span class="tg"></span></label>`).join('') : '';
+    `<label class="sw-row"><span class="t"><b>${esc(CAT_LABEL[k] || k)}</b><span>${esc(clean(v).replace(/^[^—]*—\s*/, ''))}</span></span>`
+    + `<input type="checkbox" role="switch" value="${esc(k)}" ${chosen.has(k) ? 'checked' : ''}><span class="tg"></span></label>`).join('') : '';
   let intro = '', can = true;
   if (!PUSH || !PUSH.enabled) { intro = PUSH && PUSH.reason ? PUSH.reason : 'Push notifications are not available on this server.'; can = false; }
   else if (!window.isSecureContext) { intro = 'Notifications need the HTTPS address (the Tailscale https:// link).'; can = false; }
@@ -703,7 +753,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 }
 
 /* ------------------------------------------------------------------ boot */
-paintSound(); renderStations(); renderAlertCats();
+paintSound(); renderStations(); loadStations();
 tickClock(); setInterval(tickClock, 1000);
 tickTraffic(); setInterval(tickTraffic, 5000);
 tickNotes(); setInterval(tickNotes, 6000);

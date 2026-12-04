@@ -128,6 +128,10 @@ for path, ctype in (("/app.js", "text/javascript"), ("/app.css", "text/css"), ("
                     ("/icon.svg", "image/svg+xml")):
     st, h, body = req("GET", path)
     check(f"{path} served", (st, h.get("content-type", "").split(";")[0], len(body) > 50), (200, ctype, True))
+for font in ("bricolage-grotesque-latin", "plus-jakarta-sans-latin", "jetbrains-mono-latin"):
+    st, h, body = req("GET", f"/{font}.woff2")
+    check(f"{font} served as a font", (st, h.get("content-type"), body[:4]), (200, "font/woff2", b"wOF2"))
+check("fonts cached hard", "immutable" in (h.get("cache-control") or ""), True)
 st, h, body = req("GET", "/icon-512.png")
 check("PNG signature", body[:8], b"\x89PNG\r\n\x1a\n")
 st, h, body = req("GET", "/sw.js")
@@ -153,6 +157,10 @@ st, _, body = req("GET", "/api/aircraft", auth)
 check("aircraft includes flagged", json.loads(body)["flagged"][0]["hex"], "7c5c42")
 st, _, body = req("GET", "/api/notes?limit=9999", auth)
 check("notes provider called (capped)", len(json.loads(body)), 3)
+st, _, body = req("GET", "/api/stations", auth)
+check("stations labelled ICAO + facility", {x["icao"]: x["code"] for x in json.loads(body)},
+      {"YBCG": "YBCG CTR", "YBCG_TWR": "YBCG TWR", "YSPT": "YSPT CTAF", "YBBN": "YBBN TWR"})
+check("stations need sign-in", req("GET", "/api/stations")[0], 403)
 st, _, body = req("GET", "/api/ra", auth)
 check("ra provider", json.loads(body)["state"], "today")
 st, _, body = req("GET", "/api/timeline?hex=7c5c42", auth)

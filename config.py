@@ -134,7 +134,9 @@ _PROMPT_YBBN = (
     "contact Ground one two one decimal seven."
 )
 
-# Each entry is one monitored ATC feed. "mount" is the LiveATC mount name; the
+# Each entry is one monitored ATC feed. "code" is the label every view shows
+# for it, ICAO plus facility ("YBBN TWR"), so a station is never just "BN";
+# "name" is the position's full name. "mount" is the LiveATC mount name; the
 # default URL is built from it via the redirector. The URL can still be
 # overridden without a code change via STREAM_URL_<ICAO> in .env, or at runtime
 # via the Discord /seturl <ICAO> <url> command (see README.md).
@@ -145,6 +147,7 @@ _PROMPT_YBBN = (
 STREAMS = [
     {
         "icao": "YBCG",
+        "code": "YBCG CTR",
         "name": "Brisbane Centre",
         "mount": "ybcg3_centre",
         "headers": _HEADERS,
@@ -157,6 +160,7 @@ STREAMS = [
         # Brisbane Centre sector audio hosted under a ybcg mount — this is the
         # aerodrome's own frequencies (121.800 / 118.700).
         "icao": "YBCG_TWR",
+        "code": "YBCG TWR",
         "name": "Gold Coast Tower",
         "mount": "ybcg3_gnd_twr",
         "headers": _HEADERS,
@@ -166,6 +170,7 @@ STREAMS = [
     },
     {
         "icao": "YSPT",
+        "code": "YSPT CTAF",
         "name": "Southport",
         "mount": "yspt2",
         "headers": _HEADERS,
@@ -175,6 +180,7 @@ STREAMS = [
     },
     {
         "icao": "YBBN",
+        "code": "YBBN TWR",
         "name": "Brisbane Tower",
         "mount": "ybbn7_twr",
         "headers": _HEADERS,
