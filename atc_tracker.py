@@ -1331,7 +1331,7 @@ def _send_telegram(
     tier: int,
     military: Optional[list] = None,
 ) -> None:
-    label = f"{icao} {station_name}"
+    label = _stn(icao, station_name)
     if tier == TIER_EMERGENCY:
         header = f"\U0001f6a8 <b>[EMERGENCY]</b> {label}"
     elif tier == TIER_INTEREST:
@@ -1451,6 +1451,14 @@ _discord_outbox: Optional[DiscordOutbox] = None
 # Set in main(). Module-level so _handle_command can reach it, the same way it
 # reaches _transcriber_ref and _discord_outbox.
 _adsb_poller: Optional["adsb_tracker.AdsbPoller"] = None
+
+
+def _stn(icao: str, station_name: str = "") -> str:
+    """How a radio position is named to people: ICAO plus facility, then its
+    full name ("YBCG TWR · Gold Coast Tower"). A bare id such as "YBCG"
+    read as the Gold Coast aerodrome when the feed is Brisbane Centre."""
+    code = next((s.get("code") for s in config.STREAMS if s["icao"] == icao), "") or icao.replace("_", " ")
+    return f"{code} · {station_name}" if station_name else code
 
 
 def _discord_channel_for(icao: str) -> str:
@@ -1664,11 +1672,11 @@ def _send_discord(
     military: Optional[list] = None,
 ) -> None:
     if tier == TIER_EMERGENCY:
-        title = f"\U0001f6a8 {icao} {station_name}"
+        title = f"\U0001f6a8 {_stn(icao, station_name)}"
     elif tier == TIER_INTEREST:
-        title = f"\U0001f534 {icao} {station_name}"
+        title = f"\U0001f534 {_stn(icao, station_name)}"
     else:
-        title = f"\U0001f4fb {icao} {station_name}"
+        title = f"\U0001f4fb {_stn(icao, station_name)}"
     # "timestamp" drives Discord's own localized clock display in the embed —
     # set to when the transmission was received (ts_iso), not when this POST
     # happens, since transcription can lag behind receipt by several seconds.
@@ -1696,10 +1704,10 @@ def _send_discord(
     alert_embed = dict(embed)
     if tier == TIER_EMERGENCY:
         matched = ", ".join(_matched_keywords(text, KEYWORDS_EMERGENCY)) or "emergency"
-        alert_embed["title"] = f"\U0001f6a8 EMERGENCY — {icao} {station_name}"
+        alert_embed["title"] = f"\U0001f6a8 EMERGENCY — {_stn(icao, station_name)}"
         _enqueue_discord(
             DISCORD_ALERTS_CHANNEL_ID,
-            content=f"@here **{matched.upper()}** on {icao} {station_name}",
+            content=f"@here **{matched.upper()}** on {_stn(icao, station_name)}",
             embed=alert_embed,
             priority=True,
             allowed_mentions={"parse": ["everyone"]},
@@ -1708,7 +1716,7 @@ def _send_discord(
         labels = _matched_keywords(text, KEYWORDS_INTEREST)
         labels += [m.label for m in (military or []) if m.strong]
         matched = ", ".join(dict.fromkeys(labels))
-        alert_embed["title"] = f"\U0001f534 {matched or 'ALERT'} — {icao} {station_name}"
+        alert_embed["title"] = f"\U0001f534 {matched or 'ALERT'} — {_stn(icao, station_name)}"
         _enqueue_discord(DISCORD_ALERTS_CHANNEL_ID, embed=alert_embed, priority=True)
 
 
@@ -2826,7 +2834,7 @@ def _process_radio_intel(
             ):
                 quote = text if len(text) <= 90 else text[:88] + "…"
                 _adsb_live_cards.note(
-                    m.track.hex, "\U0001f4fb", f"heard on {icao}: “{quote}”", at=now, news=True,
+                    m.track.hex, "\U0001f4fb", f"heard on {_stn(icao)}: “{quote}”", at=now, news=True,
                 )
         flag = radio_intel.should_flag(m, tier) and (
             tier >= TIER_EMERGENCY
@@ -2893,7 +2901,7 @@ def _send_radio_flag(
     channel_id = config.DISCORD_CHANNEL_AIRSPACE
     if _display_ref is not None:
         _display_ref.log(Text(
-            f"\U0001f6e1 Flagged {', '.join(m.callsign.canonical for m in flagged)} on {icao}",
+            f"\U0001f6e1 Flagged {', '.join(m.callsign.canonical for m in flagged)} on {_stn(icao)}",
             style="bold magenta",
         ))
     if not (config.DISCORD_ENABLED and channel_id):
@@ -2922,7 +2930,7 @@ def _send_radio_flag(
     embed = {
         "title": (
             f"\U0001f4fb {', '.join(m.callsign.canonical for m in flagged)} — "
-            f"{icao} {station_name}"
+            + _stn(icao, station_name)
         )[:256],
         "description": f"> {text}",
         "color": colour,
@@ -2991,7 +2999,7 @@ def _send_military_radio(
         fields.append({"name": f"\U0001f396️ {m.label}"[:256], "value": "\n".join(lines)[:1024], "inline": False})
 
     embed = {
-        "title": f"\U0001f4fb {', '.join(m.label for m in fresh)} heard on {icao} {station_name}"[:256],
+        "title": f"\U0001f4fb {', '.join(m.label for m in fresh)} heard on {_stn(icao, station_name)}"[:256],
         "description": f"> {text}"[:4000],
         "color": 0xE67E22,
         "fields": fields,
@@ -3010,19 +3018,19 @@ def _publish_radio_activity(text: str, icao: str, station_name: str, tier: int,
     strong = [m for m in military or [] if m.strong]
     if tier >= TIER_EMERGENCY:
         matched = ", ".join(_matched_keywords(text, KEYWORDS_EMERGENCY)) or "Emergency"
-        activity.publish("emergency", f"\U0001f6a8 {matched.upper()} on {icao} {station_name}",
+        activity.publish("emergency", f"\U0001f6a8 {matched.upper()} on {_stn(icao, station_name)}",
                          quote, level=activity.LEVEL_URGENT, url=_web_link(),
                          key=f"{icao}:{text[:60]}", dedupe_sec=60)
     elif strong:
         labels = ", ".join(dict.fromkeys(m.label for m in strong))
         detail = " · ".join(b for b in (strong[0].aircraft, strong[0].squadron) if b)
-        activity.publish("military", f"\U0001f4fb {labels} heard on {icao}",
+        activity.publish("military", f"\U0001f4fb {labels} heard on {_stn(icao)}",
                          (f"{detail}\n" if detail else "") + quote,
                          level=activity.LEVEL_NOTABLE, url=_web_link(),
                          key=labels.upper(), dedupe_sec=config.MILITARY_RADIO_COOLDOWN_SEC)
     elif tier >= TIER_INTEREST:
         labels = ", ".join(_matched_keywords(text, KEYWORDS_INTEREST)) or "Interest"
-        activity.publish("radio", f"\U0001f534 {labels} on {icao} {station_name}", quote,
+        activity.publish("radio", f"\U0001f534 {labels} on {_stn(icao, station_name)}", quote,
                          level=activity.LEVEL_NOTABLE, url=_web_link(),
                          key=f"{icao}:{text[:60]}", dedupe_sec=120)
 

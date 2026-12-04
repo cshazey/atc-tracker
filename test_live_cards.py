@@ -118,6 +118,11 @@ for i in range(16, 18):
 texts = [t for _, _, t in card["timeline"]]
 check("radio note folded onto the card", any(t.startswith("heard on") for t in texts), True)
 
+print("Station labels")
+check("ICAO plus facility, then the name", AT._stn("YBBN", "Brisbane Tower"), "YBBN TWR · Brisbane Tower")
+check("Gold Coast tower is not shown as a raw id", AT._stn("YBCG_TWR"), "YBCG TWR")
+check("an unknown station falls back to its id", AT._stn("YAMB"), "YAMB")
+
 print("Restricted-area schedule")
 now = datetime(2026, 12, 4, 0, 0, tzinfo=timezone.utc)
 period = RA.RaPeriod(start=now + timedelta(hours=1, minutes=30),

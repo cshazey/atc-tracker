@@ -61,7 +61,12 @@ _ASSETS = {
     "app.js": ("app.js", "text/javascript; charset=utf-8"),
     "app.css": ("app.css", "text/css; charset=utf-8"),
     "sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    # Self-hosted type (SIL Open Font License), the same faces as Vector.
+    "bricolage-grotesque-latin.woff2": ("fonts/bricolage-grotesque-latin.woff2", "font/woff2"),
+    "plus-jakarta-sans-latin.woff2": ("fonts/plus-jakarta-sans-latin.woff2", "font/woff2"),
+    "jetbrains-mono-latin.woff2": ("fonts/jetbrains-mono-latin.woff2", "font/woff2"),
 }
+_FONTS = {k for k, (_, ctype) in _ASSETS.items() if ctype == "font/woff2"}
 _asset_cache: dict = {}
 _asset_lock = threading.Lock()
 
@@ -139,20 +144,20 @@ def check_session(token: str, now: float = None) -> bool:
 # ---------------------------------------------------------------------------
 
 _ICON_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-<rect width="64" height="64" rx="14" fill="#0b0e13"/>
-<g fill="none" stroke="#1f6feb" stroke-width="2.2"><circle cx="32" cy="32" r="24"/>
-<circle cx="32" cy="32" r="15" opacity=".7"/><circle cx="32" cy="32" r="6" opacity=".5"/></g>
-<path d="M32 32 L52 18 A24 24 0 0 1 56 32 Z" fill="#1f6feb" opacity=".35"/>
-<circle cx="44" cy="22" r="4.2" fill="#e67e22"/></svg>"""
+<rect width="64" height="64" rx="10" fill="#050607"/>
+<g fill="none" stroke="#edeff2" stroke-width="2"><circle cx="32" cy="32" r="24"/>
+<circle cx="32" cy="32" r="15" opacity=".45"/><circle cx="32" cy="32" r="6" opacity=".3"/></g>
+<path d="M32 32 L52 18 A24 24 0 0 1 56 32 Z" fill="#edeff2" opacity=".18"/>
+<circle cx="44" cy="22" r="3.6" fill="#ffae00"/></svg>"""
 
 
 def _png(size: int) -> bytes:
     """The same radar icon as a PNG (iOS wants PNG for the home screen)."""
     import math
-    bg, ring, blip = (11, 14, 19), (31, 111, 235), (230, 126, 34)
+    bg, ring, blip = (5, 6, 7), (237, 239, 242), (255, 174, 0)
     c = size / 2.0
     rows = []
-    rings = ((0.375 * size, 1.0), (0.234 * size, 0.7), (0.094 * size, 0.5))
+    rings = ((0.375 * size, 1.0), (0.234 * size, 0.45), (0.094 * size, 0.3))
     lw = max(1.0, size * 0.034)
     bx, by, br = size * 0.6875, size * 0.34375, size * 0.066
     corner = size * 0.22
@@ -170,8 +175,8 @@ def _png(size: int) -> bytes:
             d = ((px - c) ** 2 + (py - c) ** 2) ** 0.5
             ang = math.atan2(py - c, px - c)
             if d < 0.375 * size and sweep_a <= ang <= sweep_b:
-                r, g, b = (int(r + (ring[0] - r) * 0.35), int(g + (ring[1] - g) * 0.35),
-                           int(b + (ring[2] - b) * 0.35))
+                r, g, b = (int(r + (ring[0] - r) * 0.18), int(g + (ring[1] - g) * 0.18),
+                           int(b + (ring[2] - b) * 0.18))
             for rad, op in rings:
                 k = max(0.0, min(1.0, lw / 2 + 0.5 - abs(d - rad))) * op
                 if k:
@@ -211,8 +216,8 @@ def _manifest(session: str = "") -> bytes:
         "start_url": start,
         "scope": "./",
         "display": "standalone",
-        "background_color": "#0b0e13",
-        "theme_color": "#0b0e13",
+        "background_color": "#050607",
+        "theme_color": "#050607",
         "icons": [
             {"src": "icon-192.png", "sizes": "192x192", "type": "image/png"},
             {"src": "icon-512.png", "sizes": "512x512", "type": "image/png"},
@@ -258,13 +263,13 @@ def _marker_version() -> str:
 
 _FORBIDDEN_PAGE = b"""<!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ATC Ops</title><body style="background:#0b0e13;color:#e6edf3;font:15px -apple-system,sans-serif;padding:24px">
+<title>ATC Ops</title><body style="background:#050607;color:#edeff2;font:15px -apple-system,sans-serif;padding:24px">
 <h3>Signed out</h3><p>Open ATC Ops with the link the tracker posts in <b>#commands</b> when it
 starts (it ends in <code>?token=&hellip;</code>). This device then stays signed in.</p></body>"""
 
 # Paths anyone may fetch: static, and nothing in them is private.
 _PUBLIC = {"manifest.webmanifest", "sw.js", "app.js", "app.css", "icon.svg",
-           "icon-192.png", "icon-512.png", "apple-touch-icon.png", "favicon.ico"}
+           "icon-192.png", "icon-512.png", "apple-touch-icon.png", "favicon.ico"} | _FONTS
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -378,6 +383,7 @@ class _Handler(BaseHTTPRequestHandler):
             "api/zones": lambda: self._json(self._zones()),
             "api/watch": lambda: self._json(self._watch()),
             "api/notes": lambda: self._json(self._notes(query)),
+            "api/stations": lambda: self._json(self._stations()),
             "api/ra": lambda: self._json(self._ra()),
             "api/activity": lambda: self._json(self._activity(query)),
             "api/timeline": lambda: self._json(self._timeline(query)),
@@ -400,7 +406,9 @@ class _Handler(BaseHTTPRequestHandler):
             fname, ctype = _ASSETS[name]
             # The page asks for app.js/app.css with ?v=<hash>, so they may be
             # cached hard; the service worker must always be revalidated.
-            cache = "no-cache" if name == "sw.js" else "public, max-age=86400"
+            cache = ("no-cache" if name == "sw.js" else
+                     "public, max-age=31536000, immutable" if name in _FONTS else
+                     "public, max-age=86400")
             return self._send(200, _read_asset(fname), ctype, cache=cache)
         if name in ("icon.svg", "favicon.ico"):
             return self._send(200, _ICON_SVG, "image/svg+xml", cache="public, max-age=86400")
@@ -542,6 +550,13 @@ class _Handler(BaseHTTPRequestHandler):
         if self.poller is None or self.poller.store is None:
             return []
         return self.poller.store.recent_events(50)
+
+    @staticmethod
+    def _stations() -> list:
+        """The monitored radio positions, labelled once here for every view:
+        ICAO plus facility ("YBBN TWR") and the position's full name."""
+        return [{"icao": st["icao"], "code": st.get("code") or st["icao"],
+                 "name": st.get("name") or st["icao"]} for st in config.STREAMS]
 
     def _notes(self, query) -> list:
         """Recent ATC transcripts, newest first."""

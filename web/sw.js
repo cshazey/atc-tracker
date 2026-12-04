@@ -3,7 +3,7 @@
  * tracker is unreachable. API responses are never cached — stale aircraft
  * positions are worse than none. */
 'use strict';
-const SHELL = 'atc-shell-v2';
+const SHELL = 'atc-shell-v3';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => {
@@ -19,7 +19,7 @@ self.addEventListener('fetch', e => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.includes('/api/')) return;
   const scope = new URL(self.registration.scope).pathname;
-  const shell = url.pathname === scope || /\/(app\.js|app\.css|icon[-\w]*\.(png|svg)|apple-touch-icon\.png)$/.test(url.pathname);
+  const shell = url.pathname === scope || /\/(app\.js|app\.css|icon[-\w]*\.(png|svg)|apple-touch-icon\.png|[-\w]+\.woff2)$/.test(url.pathname);
   if (!shell) return;
   // Network first, cache as fallback.
   e.respondWith(fetch(req).then(resp => {

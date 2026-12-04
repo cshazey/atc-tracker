@@ -468,7 +468,9 @@ Set `ADSB_WEB_BIND=tailscale` (the default in `.env.example`) and it listens on 
 
 ## ATC Ops web app
 
-One screen for the whole picture, built to live on your phone's home screen next to Discord. The design borrows from the flight deck: the EFIS colour code (green normal, cyan selected, amber caution and military, red warning, magenta watched), each aircraft of interest as an ATC flight strip with labelled ALT / GS / TRK / RNG fields, radar-style data blocks (callsign, altitude in hundreds, ground speed) on the map with 10/20/30/50 NM range rings, an annunciator bar for Evans Head, and UTC and local clocks. There are no emoji in the app or its notifications.
+One screen for the whole picture, built to live on your phone's home screen next to Discord. It uses the design language of Vector: monochrome on near-black, square corners, hairline dividers, small mono labels and tabular figures, with Vector's type (Bricolage Grotesque, Plus Jakarta Sans, JetBrains Mono, self-hosted). Colour only carries meaning: red for an emergency or an active restricted area, amber for military and watched aircraft or an area active later today, cyan for the aircraft you picked. The map keeps radar-style data blocks (callsign, altitude in hundreds, ground speed) and 10/20/30/50 NM range rings. There are no emoji in the app or its notifications.
+
+Radio stations are labelled the same way everywhere, ICAO plus facility then the full name (**YBCG CTR** Brisbane Centre, **YBCG TWR** Gold Coast Tower, **YSPT CTAF** Southport, **YBBN TWR** Brisbane Tower). On the Radio tab, **Stations** is a drop-down to choose which ones you hear; the choice is remembered on that device.
 
 
 

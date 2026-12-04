@@ -40,12 +40,20 @@ Discord is active once `DISCORD_BOT_TOKEN`, `DISCORD_ALERTS_CHANNEL_ID`, `DISCOR
 
 ## Channel reference
 
+Every station is labelled the same way everywhere (Discord titles, the web app,
+alerts): ICAO plus facility, then the full name, e.g. **YBBN TWR · Brisbane Tower**.
+The label lives in `config.STREAMS` (`code` and `name`).
+
 | Category | Channel | Feeds from | `.env` var |
 |---|---|---|---|
-| ctafs | `#ybcg-brisbane-center` | YBCG Brisbane Centre | `DISCORD_CHANNEL_YBCG` |
-| ctafs | `#ybcg-tower` | YBCG_TWR Gold Coast Ground/Tower | `DISCORD_CHANNEL_YBCG_TOWER` |
-| ctafs | `#yspt-southport-ctaf` | YSPT Southport | `DISCORD_CHANNEL_YSPT` |
-| ctafs | `#ybbn-brisbane-center` | YBBN Brisbane Tower | `DISCORD_CHANNEL_YBBN` |
+| ctafs | `#ybcg-brisbane-center` | YBCG CTR · Brisbane Centre | `DISCORD_CHANNEL_YBCG` |
+| ctafs | `#ybcg-tower` | YBCG TWR · Gold Coast Tower (and Ground) | `DISCORD_CHANNEL_YBCG_TOWER` |
+| ctafs | `#yspt-southport-ctaf` | YSPT CTAF · Southport | `DISCORD_CHANNEL_YSPT` |
+| ctafs | `#ybbn-brisbane-tower` | YBBN TWR · Brisbane Tower | `DISCORD_CHANNEL_YBBN` |
+
+The Brisbane Tower channel was first created as `#ybbn-brisbane-center`, which
+reads as Brisbane Centre. Renaming it in Discord keeps its ID, so nothing in
+`.env` changes.
 | alerts | `#alerts` | Every station (emergency + interest matches) | `DISCORD_ALERTS_CHANNEL_ID` |
 | adsb | `#mil-tracker` | Live ADS-B: military + notable aircraft | `DISCORD_CHANNEL_MILITARY` |
 | adsb | `#gc-flights` | Live ADS-B: Gold Coast Airport arrivals/departures | `DISCORD_CHANNEL_FLIGHTS` |
