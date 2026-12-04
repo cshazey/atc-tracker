@@ -215,9 +215,33 @@ Every command reply appears in `#commands`, and any station mute/unmute or globa
 
 - One **pinned status board** covers all four areas: active or deactivated, the NOTAM'd periods for the next 72 h (`RA_LOOKAHEAD_HOURS`), limits and NOTAM id. It is updated on every check.
 - **Type `status`** in this channel (or in `#commands`, or to the Telegram bot) for a fresh status of every area. `/ra` does the same; `/r638` gives only R638A/B/C, and `/ra R625A` works for any restricted area. If NAIPS is unreachable, the reply shows the last good check and its time.
-- **`@here` alert** when an area goes **ACTIVE**, and again when it **DEACTIVATES**. Areas that change in the same check go out as one alert (R638A/B/C activating together is one ping). Alerts are mirrored to `#alerts` without a ping.
+- **NOTAM schedule news, with `@here`, from the moment it is published.** NAIPS lists NOTAM'd activations up to 72 h ahead, so the tracker announces each one the first time it appears: *📅 R638A/B/C activation published · Thu 4 Dec 11:30 → 13:45 · starts in 2 hours · NOTAM C1306/26*. Then:
+  - ✏️ when the published times **change**, and ❌ when it is **cancelled** (no ping);
+  - 📋 a **morning-of recap** at the start of the watch hours (07:00) for anything announced on an earlier day;
+  - ⏰ a **reminder 30 minutes before** it starts (`RA_REMINDER_MIN`).
+
+  An activation already running when the tracker starts isn't announced as news; the ACTIVE alert covers it. Already-announced activations are remembered in `data/ra_schedule.json`, so a restart doesn't repeat them. Turn the pings off with `RA_SCHEDULE_PING=0`, or the whole feature with `RA_SCHEDULE_ENABLED=0`.
+- The pinned board's headline reads 🔴 **ACTIVE until 13:45**, 🟠 **ACTIVE TODAY 11:30–13:45 · starts in 2 hours** (with an orange embed), 🟢 **Deactivated now · next: …**, or 🟢 **All deactivated**. You can tell at a glance whether today is a range day.
+- **`@here` alert** when an area goes **ACTIVE**, and again when it **DEACTIVATES** (*ended: R638A/B/C deactivated*). Areas that change in the same check go out as one alert (R638A/B/C activating together is one ping). Alerts are mirrored to `#alerts` without a ping.
 - Checks run 07:00–19:00 local (`RA_WATCH_HOURS`): every 30 min while idle, and every 15 min once an area is active, until NAIPS shows it deactivated. The watch also checks a minute after any NOTAM'd start or end time it already knows about.
 - If an area is still active at 19:00, one unpinged "still active" note is posted and checks resume at 07:00.
 - NAIPS failures: connection drops, DNS blips, 5xx answers and truncated replies are retried (2 s, 5 s, 10 s) on a kept-alive connection. Only an outage that lasts 3 checks is reported in `#commands`, once for all areas, plus once on recovery.
 
 Change the list with `RA_WATCH=R609,R638A,R638B,R638C,R625A`. Each area posts to `DISCORD_CHANNEL_<AREA>_ACTIVITY`. R638A/B/C fall back to `DISCORD_CHANNEL_R638_ACTIVITY` and then to the R609 channel. Anything else falls back to the airspace channel. Areas in the same channel share one board.
+
+## Notifications without the spam
+
+The bot is built so that you can let a few channels notify you and mute the rest, and still not miss anything:
+
+| Channel | Phone setting | Why |
+|---|---|---|
+| `#mil-tracker` | **All messages** | One card per sortie, edited in place (silent). It only re-posts, and so notifies, when there is news: inbound, outbound, landed, heard on the radio. Military callsigns heard on the radio post here too. |
+| `#alerts` | **All messages** (or @mentions only) | Emergencies `@here`; everything else here is a mirror. |
+| Restricted-area channel | **All messages** | Published / changed / reminder / active / ended. A handful a week. |
+| `#airspace-watch` | @mentions only | Zone entries and radio flags. The first zone entry of a sortie lands here, and later ones fold onto the card. |
+| Station channels, `#gc-flights` | Muted | Every transmission. Read them when you want to, or use the web app's Radio tab. |
+
+Edits never notify on Discord, so live cards and pinned boards stay quiet. A notification means a new message, and a new message means news.
+
+**Or use the web app's notifications instead.** [ATC Ops](README.md#atc-ops-web-app) on your home screen can push emergencies, military, restricted-area news, airspace and radio categories, chosen per device and rate-limited. Tapping one opens the aircraft on the map with its timeline. Many people mute Discord entirely and keep just these.
+

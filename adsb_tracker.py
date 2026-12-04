@@ -51,6 +51,7 @@ import adsb_store
 import airspace
 import config
 import geo
+import geo_context
 
 # Presence states.
 ST_SEEDING = "seeding"
@@ -245,6 +246,17 @@ class Track:
 
     def as_dict(self, zone_names: Optional[dict] = None) -> dict:
         zone_names = zone_names or {}
+        row = self._as_dict(zone_names)
+        # Plain-English position ("2 nm off Surfers Paradise, inbound…") for
+        # the live cards and the web app. Cheap: ~90 haversines per track.
+        try:
+            row["ctx"] = geo_context.summarise(row)
+        except Exception:
+            row["ctx"] = {}
+        return row
+
+    def _as_dict(self, zone_names: dict) -> dict:
+        closing = self.closing_kt()
         return {
             "hex": self.hex,
             "ident": self.ident,
@@ -278,6 +290,8 @@ class Track:
             "heard": self.heard(),
             "dist_nm": self.home_dist_nm,
             "bearing": self.home_bearing,
+            "closing_kt": round(closing, 1) if closing is not None else None,
+            "eta_sec": self.eta_sec() if closing else None,
             "military": self.classification.military,
             "probable": self.classification.probable,
             "confidence": self.classification.confidence,

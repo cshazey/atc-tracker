@@ -12,7 +12,9 @@ Detects each radio call via voice activity detection, transcribes it with a loca
 
 Alerts are two-tier: **emergency** terms (MAYDAY, PAN PAN, declared emergencies, 7700/7600, squawk 7500) ping `@here` in `#alerts`; **interest** terms (military callsigns and types, RESTRICTED, COASTAL) post to `#alerts` without a ping. Both are highlighted in red in the terminal.
 
-Restricted areas **R609 and R638A/B/C (Evans Head)** are watched via NAIPS from 07:00 to 19:00. `@here` alerts go out when any of them activates and when it deactivates. Type `status` in the channel for all of them. See DISCORD.md.
+Restricted areas **R609 and R638A/B/C (Evans Head)** are watched via NAIPS from 07:00 to 19:00. `@here` alerts go out the moment an activation is **published** (not just when it starts), when it changes or is cancelled, 30 minutes before it starts, when it activates and when it ends; the pinned board turns orange with *ACTIVE TODAY 11:30–13:45 · starts in 2 h*. Type `status` in the channel for all of them. See DISCORD.md.
+
+**ATC Ops**, a web app you can add to your phone's home screen, puts it all on one screen: a live map, the aircraft of interest in plain English (*"2 nm off Surfers Paradise · 3,500 ft ↓ · inbound to YBCG · ETA ~3 min"*) with each one's sortie timeline, a searchable radio feed, an alert feed, and the restricted areas, plus push notifications you choose per device. See [ATC Ops web app](#atc-ops-web-app).
 
 Every transcript is also checked against a [scraped register of ADF callsigns](#military-callsign-detection), so "Falcon one one" is flagged as a 6 SQN Growler without anyone having to add FALCON to a keyword list.
 
@@ -155,6 +157,8 @@ Whisper hallucinates on quiet or noisy audio, and it does so *confidently* — a
 - **Phrase-repetition filter** — any 1–6 word phrase repeated 4+ times ("turning base, turning base, turning base…").
 - **Prompt-echo detector** — output whose 5-grams overlap the station's own prompt by more than half.
 - **Filler blocklist** — "Thank you.", "Thanks for watching", and similar subtitle-training artefacts.
+
+**Australian-accent repairs** (`transcript_fixes.py`, `TRANSCRIPT_FIXES_ENABLED=1`). Whisper reliably mishears the phonetic alphabet in an Australian accent: *Kelo*, *Julia*, *Tanger*, *Foxhot*, *Papar*, and "Gulf" or "Gold" for Golf. These are repaired only **inside a callsign run** (next to other phonetic words), so "Yankee Kelo Whiskey" becomes *Kilo* while ordinary English like "the data shows" is left alone. Local place names get the same treatment: *Corpus Point* → Porpoise Point, *Seawell* → Seaworld, *Jumping Pin* → Jumpinpin, *Golf Coast* → Gold Coast. Across 26,000 logged transcripts this changes about 3% of lines and never touches a correct "Gold Coast". The CSV's `raw_text` column always keeps Whisper's own words. `test_transcript_fixes.py` pins the behaviour with real lines from the logs.
 
 Each station has its own short prompt (see `config.py`). **Keep every prompt under 200 tokens.** Whisper's prompt window is 223 tokens and it silently keeps only the *tail* of anything longer — a single 232-token prompt shared across stations once got truncated down to its Southport section, and every station then echoed Southport phraseology into its transcripts. `test_filters.py` asserts the limit:
 
@@ -388,6 +392,21 @@ The same idea runs through the rest. Each airspace zone uses a Schmitt trigger �
 
 Turn the volume down further with `ADSB_QUIET_HOURS`, `ADSB_CIVIL_REPORTING=mil_only`, or by raising `ADSB_LOST_SEC`. Disable entirely with `ADSB_ENABLED=0`, `--no-adsb`, or `/adsb off`.
 
+### Live cards: one message per sortie
+
+Each military or notable aircraft (or formation) in `#mil-tracker` gets **one card**, edited in place as it moves (edits don't notify). The card says:
+
+> **SIC · L-39 Albatros**  📍 **2 nm off Surfers Paradise** · 3,500 ft ↓
+> ↗️ 280 kt · heading S (180°) · descending 800 fpm
+> 🧭 Inbound to YBCG · 7 nm NNW · closing 274 kt · ETA ~2 min
+> ⏩ in 3 min: ~off Coolangatta
+> **Timeline** 11:02 📡 first tracked · 8 nm off Main Beach · 11:04 🎯 entered Gold Coast CTR · 11:06 🧭 now inbound · 11:07 📻 heard on YBCG_TWR · 11:15 🧭 now outbound
+> [Live map](#) · [globe.adsbexchange.com](#)
+
+Zone entries and exits, predicted entries, inbound and departure calls, the turn from inbound to outbound, and radio mentions all go **on the card's timeline** instead of each being a separate post. That turned the eleven messages VH-SIC produced on 4 Dec 2026 into one. The first zone entry of a sortie still alerts `#airspace-watch`, and later ones within 20 minutes only go on the card. Emergencies always post.
+
+When a card has **news** (inbound, outbound, landed, heard on the radio, back in range) and other messages have pushed it up the channel, it is **re-posted at the bottom and the old copy deleted**. Live aircraft stay at the bottom, finished sorties sit above (greyed, *out of range*), and the re-post is the one notification you get. That happens at most once per card every 2 minutes (`ADSB_CARD_BUMP_MIN_SEC`).
+
 ### Commands
 
 `/air` what is airborne · `/mil` military and probable military only · `/track VH-SIC` detail on one aircraft, falling back to a live lookup if it is out of range · `/watch` and `/unwatch` · `/adsb` poller health. Zone, radio and digest commands are under [Airspace watch](#airspace-watch).
@@ -437,7 +456,7 @@ A match stays attached to the aircraft for 15 minutes, so its zone alerts, live 
 
 ### Map
 
-Set `ADSB_WEB_ENABLED=1` for a live map at `http://localhost:8099` — everything tracked, the airspace zones drawn, aircraft coloured by role (red emergency, pink watchlist, orange military, blue emergency services, grey probable, purple notable, blue-grey civil), with a dashed 3-minute vector on every flagged aircraft. The sidebar adds the zone board, a watch feed of zone events and flagged radio calls, and callsign chips on each transcript — click one to jump to the aircraft it was matched to. It is read-only: GET and HEAD only, no filesystem serving, unknown paths 404.
+Set `ADSB_WEB_ENABLED=1` for a live map at `http://localhost:8099` — everything tracked, the airspace zones drawn, aircraft coloured by role (red emergency, pink watchlist, orange military, blue emergency services, grey probable, purple notable, blue-grey civil), with a dashed 3-minute vector on every flagged aircraft. The sidebar adds the zone board, a watch feed of zone events and flagged radio calls, and callsign chips on each transcript — click one to jump to the aircraft it was matched to. It is now the [ATC Ops web app](#atc-ops-web-app), described in its own section below.
 
 Aircraft draw as their actual type: a C-17 gets the C-17 silhouette, a Hercules the Hercules, a Jet Provost a straight-wing trainer — rotated to the reported track, the same way [globe.adsbexchange.com](https://globe.adsbexchange.com/) does it. The shapes come from [tar1090](https://github.com/wiedehopf/tar1090)'s `markers.js` and live in `data/adsb_marker_shapes.json` (93 shapes, ~500 type mappings).
 
@@ -446,6 +465,48 @@ Aircraft draw as their actual type: a C-17 gets the C-17 silhouette, a Hercules 
 `data/adsb_marker_shapes.json` is plain data, so you can retype an aircraft by editing it — `"P40": ["hi_perf", 1.0]` points the Kittyhawk at the single-seat-fighter silhouette. Roughly 70 designators are this project's own additions (listed under `_extra_mappings`), mostly warbirds and local GA types tar1090 leaves to the emitter category. `test_adsb.py` checks that every mapping names a shape that exists and that every type the classifier can flag has one, so a typo fails the tests rather than silently drawing nothing.
 
 Set `ADSB_WEB_BIND=tailscale` (the default in `.env.example`) and it listens on this machine's Tailnet address **and** loopback — reachable from your phone, invisible to whatever network the machine is plugged into. The Tailscale address is found at startup by scanning for a `100.64/10` interface, so it works wherever the `tailscale` binary happens to be installed, and both URLs are printed by `run.command`, logged in the terminal, and posted to `#commands` when the tracker starts. `0.0.0.0` still works if you want it, with a warning. `ADSB_WEB_TOKEN` adds a shared secret on top.
+
+## ATC Ops web app
+
+One screen for the whole picture, built to live on your phone's home screen next to Discord:
+
+- **Aircraft**: every military or flagged aircraft as a card that says where it is in words (*"just off Surfers Paradise"*, *"6 nm off Byron Bay"*, *"over Nerang"*), height and trend, speed and heading, **inbound / outbound / crossing** relative to YBCG with closing speed and ETA, and where it will be in three minutes. Tap one to fly the map to it and see its **timeline** for the sortie (first tracked → entered the CTR → now inbound → heard on Tower → now outbound → out of range). The full list of everything in range is below, with a filter.
+- **Radio**: the last few hundred transcripts from every station (back-filled from the CSV logs on start), with station chips, an *alerts only* toggle, search, and callsign chips that jump to the matched aircraft.
+- **Alerts**: one feed of everything notable (emergencies, military aircraft first seen, zone entries, restricted-area NOTAMs, flagged radio calls), filterable by category. New ones pop a toast, and with 🔕 switched to 🔔 they make a sound.
+- **Areas**: R609 and R638A/B/C status, upcoming NOTAM'd windows with countdowns, and the zone board. A red or orange banner across the top of every tab says when Evans Head is active or active later today. The map draws the range red or orange to match.
+
+### Setting it up (once)
+
+1. **Set a token.** In `.env`: `ADSB_WEB_ENABLED=1`, `ADSB_WEB_BIND=tailscale`, and `ADSB_WEB_TOKEN=` a long random string (`python3 -c "import secrets;print(secrets.token_urlsafe(24))"`).
+2. **Give it HTTPS through Tailscale**, which phones need for notifications and the home-screen app. On the Mac running the tracker:
+   ```bash
+   tailscale serve --bg --https=8443 http://127.0.0.1:8099
+   ```
+   This serves the app at `https://<machine>.<tailnet>.ts.net:8443`, using a real certificate, **only inside your Tailnet** (it is not Funnel and not public). Port 8443 keeps it clear of anything already on 443. Check with `tailscale serve status`.
+3. **Tell the tracker that address**, so Discord cards and notifications can link to it: `WEB_PUBLIC_URL=https://<machine>.<tailnet>.ts.net:8443` in `.env`.
+4. **Open it once on the phone** with the token: `https://<machine>.<tailnet>.ts.net:8443/?token=<your token>`. The link is posted to `#commands` on every start. The token is swapped for a 90-day signed cookie and removed from the address bar.
+5. **iPhone:** Share → **Add to Home Screen**, then open it **from the home-screen icon**. iOS only allows web notifications from an installed app (iOS 16.4+). **Android / desktop Chrome:** ⋮ → *Install app*.
+6. In the app, tap 🔔, pick what you want to be told about, and hit **Turn on notifications**, then **Send test**.
+
+Notification categories, per device:
+
+| Category | Default | What |
+|---|---|---|
+| 🚨 Emergency | on | MAYDAY / PAN on frequency, 7700/7600/7500 squawks |
+| 🎖️ Military | on | military aircraft first seen, entering a watched zone, military callsign heard on the radio |
+| 🛡️ Restricted | on | Evans Head / R609: NOTAM published, changed, cancelled, 30-min reminder, active, ended |
+| 🎯 Airspace | off | other flagged aircraft (police, rescue, warbirds) entering watched airspace |
+| 📻 Radio | off | interest-tier keyword calls |
+
+Tapping a notification opens the app on that aircraft. Notifications are rate-limited (`WEBPUSH_MAX_PER_MIN`, emergencies exempt) and grouped per aircraft, so a busy sortie replaces its own earlier notification instead of stacking.
+
+### Security
+
+- Reachable only on loopback and your Tailnet (`ADSB_WEB_BIND=tailscale`); HTTPS comes from `tailscale serve`, which is Tailnet-only.
+- Every page and API call needs the session cookie. Sessions are HMAC-signed from `ADSB_WEB_TOKEN`, so **changing the token signs every device out**.
+- No file serving: a fixed set of routes, and unknown paths return 404. Strict Content-Security-Policy, no framing, no referrer.
+- The only writes are the four `api/push/*` calls that subscribe a device. They need a session, a same-origin `Origin`, a JSON body under 16 KB, and an endpoint at a real push service (Apple, Google, Mozilla, Microsoft). A subscription cannot make the tracker call anywhere else.
+- The push signing key and subscriptions live in `data/vapid_private.pem` and `data/push_subscriptions.json` (git-ignored, mode 600). Delete the subscriptions file to unsubscribe everything.
 
 ## Auto-update
 

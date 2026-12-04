@@ -107,7 +107,7 @@ STREAM_FALLBACK_HOSTS = [
 MAX_PROMPT_TOKENS = 200
 
 _PROMPT_YBCG = (
-    "Brisbane Centre, Yankee Bravo Whiskey, squawk four two one six, "
+    "Brisbane Centre, Yankee Kilo Juliet, overhead Archerfield, squawk four two one six, "
     "QNH one zero one three, descend flight level one eight zero, "
     "cleared ILS approach runway one four, contact Gold Coast Tower "
     "one one eight decimal seven, wilco."
@@ -116,14 +116,15 @@ _PROMPT_YBCG = (
 # Gold Coast Ground 121.800 + Tower 118.700 on one mount, so the prompt has to
 # cover both: taxi/clearance phraseology and takeoff/landing phraseology.
 _PROMPT_YBCG_TWR = (
-    "Gold Coast Tower, Yankee Bravo Whiskey, runway one four, cleared for takeoff, "
+    "Gold Coast Tower, Tango Foxtrot Juliet, Hastings Point, inbound via Currumbin, "
+    "runway one four, cleared for takeoff, "
     "wind zero nine zero at twelve, QNH one zero one seven, taxi via alpha, "
     "hold short runway three two, contact Ground one two one decimal eight."
 )
 
 _PROMPT_YSPT = (
-    "Southport traffic, Golf Kilo Delta, Cessna one seven two, five miles north, "
-    "inbound Southport, joining crosswind runway one four, turning base, "
+    "Southport traffic, Golf Kilo Delta, Cessna one seven two, over Porpoise Point, "
+    "Seaworld, Jumpinpin, joining crosswind runway one four, turning base, "
     "full stop, Southport."
 )
 
@@ -286,6 +287,12 @@ ATC_CORRECTIONS = [
     # following approach designator so it can't fire on unrelated text.
     (r'\bR[MF]P (Yankee|Zulu|Xray|Whiskey|Alpha|Bravo)\b', r'RNP \1'),
 ]
+
+# Context-aware repairs on top of the regexes above (transcript_fixes.py):
+# misheard phonetic-alphabet words inside callsigns ("Yankee Kelo Whiskey" →
+# Kilo) and local place names ("Corpus Point" → Porpoise Point). raw_text in
+# the CSV keeps Whisper's own words either way.
+TRANSCRIPT_FIXES_ENABLED = _flag("TRANSCRIPT_FIXES_ENABLED", "1")
 
 # ---------------------------------------------------------------------------
 # Keywords — two tiers.
@@ -726,6 +733,20 @@ ADSB_LIVE_CARDS_MAX = _int("ADSB_LIVE_CARDS_MAX", 12)
 # A card whose aircraft has been gone this long is finalised (edited to its
 # last-known state) and retired, so a re-appearance opens a fresh sighting.
 ADSB_CARD_RETIRE_SEC = _num("ADSB_CARD_RETIRE_SEC", 300)
+# Fold zone entries/exits, predicted entries and inbound/departure calls for
+# an aircraft that has a live card into that card's timeline, instead of a
+# separate #mil-tracker message each. (The L-39 that cost eleven messages on
+# 4 Dec 2026 is then one card.) The first zone entry of a sortie still alerts
+# #airspace-watch; later ones within AIRSPACE_FOLD_COOLDOWN_SEC go on the card.
+# Emergencies are never folded.
+ADSB_CARD_ABSORB_EVENTS = _flag("ADSB_CARD_ABSORB_EVENTS", "1")
+AIRSPACE_FOLD_COOLDOWN_SEC = _num("AIRSPACE_FOLD_COOLDOWN_SEC", 1200)
+# When a card has news (a new timeline entry worth knowing about) and newer
+# messages have buried it, re-post it at the bottom of the channel and delete
+# the old copy — so live aircraft stay at the bottom and the re-post is your
+# phone notification. At most once per card per ADSB_CARD_BUMP_MIN_SEC.
+ADSB_CARD_BUMP = _flag("ADSB_CARD_BUMP", "1")
+ADSB_CARD_BUMP_MIN_SEC = _num("ADSB_CARD_BUMP_MIN_SEC", 120)
 
 # Formation consolidation. Aircraft of the same type flying together — the six
 # Roulettes PC-21s, a pair of KC-30As — collapse into a single card and a
@@ -803,12 +824,26 @@ RADIO_ATTACH_MAX_BYTES = _int("RADIO_ATTACH_MAX_BYTES", 8 * 1024 * 1024)
 # Daily digest posted to #airspace-watch. Local time, HH:MM; blank disables.
 DIGEST_TIME = os.environ.get("DIGEST_TIME", "21:00").strip()
 
-# Read-only local dashboard. Off by default; see README before binding this to
+# The web app (adsb_web.py). Off by default; see README before binding this to
 # anything other than loopback.
 ADSB_WEB_ENABLED = _flag("ADSB_WEB_ENABLED", "0")
 ADSB_WEB_BIND = _str("ADSB_WEB_BIND", "127.0.0.1")
 ADSB_WEB_PORT = _int("ADSB_WEB_PORT", 8099)
 ADSB_WEB_TOKEN = os.environ.get("ADSB_WEB_TOKEN", "")
+# The address you open the app at from your phone, e.g. the Tailscale HTTPS
+# URL https://<machine>.<tailnet>.ts.net:8443 (see README "Web app"). Used for
+# "Live map" links in Discord cards and in push notifications. Blank = none.
+WEB_PUBLIC_URL = _str("WEB_PUBLIC_URL", "")
+# How long a browser stays signed in after opening the app with ?token=.
+WEB_SESSION_DAYS = _num("WEB_SESSION_DAYS", 90)
+
+# Phone notifications from the installed web app (webpush.py). Needs the app
+# served over HTTPS (Tailscale serve) and, on iPhone, added to the home screen.
+WEBPUSH_ENABLED = _flag("WEBPUSH_ENABLED", "1")
+WEBPUSH_SUBJECT = _str("WEBPUSH_SUBJECT", "mailto:atc-tracker@example.com")
+WEBPUSH_VAPID_FILE = _str("WEBPUSH_VAPID_FILE", os.path.join(_DATA_DIR, "vapid_private.pem"))
+WEBPUSH_SUBS_FILE = _str("WEBPUSH_SUBS_FILE", os.path.join(_DATA_DIR, "push_subscriptions.json"))
+WEBPUSH_MAX_PER_MIN = _int("WEBPUSH_MAX_PER_MIN", 20)
 
 # Same composition rule as DISCORD_ENABLED: the feature is on only when it has
 # somewhere to send its output.
@@ -859,6 +894,14 @@ RA_ACTIVE_INTERVAL_MIN = _num("RA_ACTIVE_INTERVAL_MIN", 15)
 # (e.g. a Friday R638 activation) on the board a day or two early.
 RA_LOOKAHEAD_HOURS = int(_num("RA_LOOKAHEAD_HOURS", 72))
 RA_STATE_FILE = _str("RA_STATE_FILE", os.path.join(_DATA_DIR, "ra_state.json"))
+# NOTAM schedule news (restricted_area.NotamSchedule): a message when an
+# activation is published, changed or cancelled, a morning-of recap at the
+# start of the watch hours, and a reminder RA_REMINDER_MIN before it starts.
+# RA_SCHEDULE_PING adds @here to those (not to cancellations).
+RA_SCHEDULE_ENABLED = _flag("RA_SCHEDULE_ENABLED", "1")
+RA_SCHEDULE_PING = _flag("RA_SCHEDULE_PING", "1")
+RA_REMINDER_MIN = _num("RA_REMINDER_MIN", 30)
+RA_SCHEDULE_FILE = _str("RA_SCHEDULE_FILE", os.path.join(_DATA_DIR, "ra_schedule.json"))
 
 
 def _ra_channel(area: str) -> str:

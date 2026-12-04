@@ -9,3 +9,5 @@ python-dotenv>=1.0.0
 scipy>=1.11.0
 # Alternate STT backend — used by --stt parakeet and bench_stt.py.
 parakeet-mlx>=0.5.2
+# Web push (RFC 8291 encryption + VAPID signing) for the home-screen app.
+cryptography>=44

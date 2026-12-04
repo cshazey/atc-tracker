@@ -339,6 +339,102 @@ section("Window parsing")
 check("default window", R.parse_window("07:00-19:00"), (dtime(7, 0), dtime(19, 0)))
 check("garbage falls back to 07-19", R.parse_window("nonsense"), (dtime(7, 0), dtime(19, 0)))
 
+section("NOTAM schedule — knowing it is coming")
+UTC = timezone.utc
+# 4 Dec 2026, the real case that prompted this: R638A/B/C NOTAM'd for
+# 01:30-03:45Z (11:30-13:45 AEST), first seen at 00:40Z (10:40 AEST).
+p_a = R.RaPeriod(start=datetime(2026, 12, 4, 1, 30, tzinfo=UTC),
+                 end=datetime(2026, 12, 4, 3, 45, tzinfo=UTC), notam="C1306/26",
+                 lower="1000 ft", upper="8000 ft")
+p_b = R.RaPeriod(start=datetime(2026, 12, 4, 1, 30, tzinfo=UTC),
+                 end=datetime(2026, 12, 4, 3, 45, tzinfo=UTC), notam="C1307/26",
+                 lower="SFC", upper="8000 ft")
+p_c = R.RaPeriod(start=datetime(2026, 12, 4, 1, 30, 25, tzinfo=UTC),
+                 end=datetime(2026, 12, 4, 3, 45, 25, tzinfo=UTC), notam="C1311/26",
+                 lower="8000 ft", upper="FL160")
+
+
+def statuses(**periods):
+    return {a: R.RaStatus(area=a, type="NOTAM", periods=tuple(ps)) for a, ps in periods.items()}
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "sched.json")
+    sch = R.NotamSchedule(reminder_min=30, state_path=path)
+    t = datetime(2026, 12, 4, 0, 40, tzinfo=UTC)
+    evs = sch.update(statuses(R609=[], R638A=[p_a], R638B=[p_b], R638C=[p_c]), t)
+    check("new NOTAM'd periods are announced", [e.kind for e in evs], [R.EV_SCHEDULED] * 3)
+    grouped = R.group_schedule_events(evs)
+    check("R638A/B/C with one window group into one message",
+          [(k, a) for k, a, _p, _prev in grouped], [(R.EV_SCHEDULED, ["R638A", "R638B", "R638C"])])
+    check("same fetch again says nothing",
+          sch.update(statuses(R609=[], R638A=[p_a], R638B=[p_b], R638C=[p_c]), t + timedelta(minutes=5)),
+          [])
+    check("no reminder 45 min out", sch.tick(datetime(2026, 12, 4, 0, 45, tzinfo=UTC)), [])
+    rem = sch.tick(datetime(2026, 12, 4, 1, 1, tzinfo=UTC))
+    check("reminder 29 min before start", [e.kind for e in rem], [R.EV_REMINDER] * 3)
+    check("reminder only once", sch.tick(datetime(2026, 12, 4, 1, 5, tzinfo=UTC)), [])
+
+    # Restart: state survives, nothing is re-announced.
+    sch2 = R.NotamSchedule(reminder_min=30, state_path=path)
+    check("restart does not re-announce",
+          sch2.update(statuses(R609=[], R638A=[p_a], R638B=[p_b], R638C=[p_c]),
+                      datetime(2026, 12, 4, 1, 10, tzinfo=UTC)), [])
+
+    # Time change on one NOTAM.
+    p_a2 = R.RaPeriod(start=p_a.start, end=datetime(2026, 12, 4, 5, 0, tzinfo=UTC),
+                      notam="C1306/26", lower="1000 ft", upper="8000 ft")
+    ch = sch2.update(statuses(R609=[], R638A=[p_a2], R638B=[p_b], R638C=[p_c]),
+                     datetime(2026, 12, 4, 1, 12, tzinfo=UTC))
+    check("extended end time reported as changed", [(e.kind, e.area) for e in ch],
+          [(R.EV_CHANGED, "R638A")])
+    check("changed carries the old period", ch[0].previous.end, p_a.end)
+
+    # Cancelled before it started.
+    cx = sch2.update(statuses(R609=[], R638A=[p_a2], R638B=[], R638C=[p_c]),
+                     datetime(2026, 12, 4, 1, 15, tzinfo=UTC))
+    check("vanished before start = cancelled", [(e.kind, e.area) for e in cx],
+          [(R.EV_CANCELLED, "R638B")])
+    # Gone once running is the watch's business, not a cancellation.
+    gone = sch2.update(statuses(R609=[], R638A=[], R638C=[p_c]),
+                       datetime(2026, 12, 4, 2, 0, tzinfo=UTC))
+    check("vanished while active is not a cancellation", gone, [])
+    check("a period still listed stays known", "R638C|C1311/26" in sch2.known, True)
+    # A fetch that lacks an area entirely (NAIPS dropped it) cancels nothing.
+    check("an area missing from the fetch is not a cancellation",
+          sch2.update(statuses(R609=[]), datetime(2026, 12, 4, 2, 5, tzinfo=UTC)), [])
+    check("...and its period is kept", "R638C|C1311/26" in sch2.known, True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    sch = R.NotamSchedule(reminder_min=30, state_path=os.path.join(tmp, "s.json"))
+    tomorrow = R.RaPeriod(start=datetime(2026, 12, 4, 23, 0, tzinfo=UTC),    # 09:00 AEST 5 Dec
+                          end=datetime(2026, 12, 5, 2, 0, tzinfo=UTC), notam="C1400/26")
+    first = sch.update(statuses(R609=[tomorrow]), datetime(2026, 12, 4, 5, 0, tzinfo=UTC))
+    check("tomorrow's NOTAM announced the day before", [e.kind for e in first], [R.EV_SCHEDULED])
+    check("no recap the same day it was announced",
+          sch.tick(datetime(2026, 12, 4, 8, 0, tzinfo=UTC)), [])
+    check("no recap before 07:00 on the day",
+          sch.tick(datetime(2026, 12, 4, 20, 30, tzinfo=UTC)), [])                # 06:30 AEST
+    recap = sch.tick(datetime(2026, 12, 4, 21, 5, tzinfo=UTC))                    # 07:05 AEST
+    check("morning-of recap at 07:00", [e.kind for e in recap], [R.EV_TODAY])
+    check("recap only once", sch.tick(datetime(2026, 12, 4, 21, 30, tzinfo=UTC)), [])
+    soon = R.RaPeriod(start=datetime(2026, 12, 5, 4, 10, tzinfo=UTC),
+                      end=datetime(2026, 12, 5, 5, 0, tzinfo=UTC), notam="C1401/26")
+    first_soon = sch.update(statuses(R609=[tomorrow, soon]), datetime(2026, 12, 5, 3, 50, tzinfo=UTC))
+    check("first seen 20 min out: announced", [e.kind for e in first_soon], [R.EV_SCHEDULED])
+    check("...and not reminded on top", sch.tick(datetime(2026, 12, 5, 3, 51, tzinfo=UTC)), [])
+
+section("Status cache result hook")
+got_results = []
+cache = R.StatusCache(["R609"], fetch=lambda a: {"R609": R.RaStatus(area="R609", type="NOTAM")},
+                      on_result=got_results.append)
+cache.get(max_age=60)
+cache.get(max_age=60)
+check("hook fires on a fresh fetch, not a cache hit", len(got_results), 1)
+bad = R.StatusCache(["R609"], fetch=lambda a: {"R609": R.RaStatus(area="R609", type="NOTAM")},
+                    on_result=lambda r: 1 / 0)
+check("a failing hook does not fail the fetch", "R609" in bad.get(max_age=60), True)
+
 print()
 if failures:
     print(f"❌ {len(failures)} check(s) failed:")
