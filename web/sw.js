@@ -3,7 +3,7 @@
  * tracker is unreachable. API responses are never cached — stale aircraft
  * positions are worse than none. */
 'use strict';
-const SHELL = 'atc-shell-v1';
+const SHELL = 'atc-shell-v2';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => {

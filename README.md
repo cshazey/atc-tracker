@@ -468,11 +468,13 @@ Set `ADSB_WEB_BIND=tailscale` (the default in `.env.example`) and it listens on 
 
 ## ATC Ops web app
 
-One screen for the whole picture, built to live on your phone's home screen next to Discord:
+One screen for the whole picture, built to live on your phone's home screen next to Discord. The design borrows from the flight deck: the EFIS colour code (green normal, cyan selected, amber caution and military, red warning, magenta watched), each aircraft of interest as an ATC flight strip with labelled ALT / GS / TRK / RNG fields, radar-style data blocks (callsign, altitude in hundreds, ground speed) on the map with 10/20/30/50 NM range rings, an annunciator bar for Evans Head, and UTC and local clocks. There are no emoji in the app or its notifications.
+
+
 
 - **Aircraft**: every military or flagged aircraft as a card that says where it is in words (*"just off Surfers Paradise"*, *"6 nm off Byron Bay"*, *"over Nerang"*), height and trend, speed and heading, **inbound / outbound / crossing** relative to YBCG with closing speed and ETA, and where it will be in three minutes. Tap one to fly the map to it and see its **timeline** for the sortie (first tracked → entered the CTR → now inbound → heard on Tower → now outbound → out of range). The full list of everything in range is below, with a filter.
 - **Radio**: the last few hundred transcripts from every station (back-filled from the CSV logs on start), with station chips, an *alerts only* toggle, search, and callsign chips that jump to the matched aircraft.
-- **Alerts**: one feed of everything notable (emergencies, military aircraft first seen, zone entries, restricted-area NOTAMs, flagged radio calls), filterable by category. New ones pop a toast, and with 🔕 switched to 🔔 they make a sound.
+- **Alerts**: one feed of everything notable (emergencies, military aircraft first seen, zone entries, restricted-area NOTAMs, flagged radio calls), filterable by category. New ones pop up at the bottom of the screen, and they also play a tone if you turn the speaker button on.
 - **Areas**: R609 and R638A/B/C status, upcoming NOTAM'd windows with countdowns, and the zone board. A red or orange banner across the top of every tab says when Evans Head is active or active later today. The map draws the range red or orange to match.
 
 ### Setting it up (once)
@@ -486,7 +488,7 @@ One screen for the whole picture, built to live on your phone's home screen next
 3. **Tell the tracker that address**, so Discord cards and notifications can link to it: `WEB_PUBLIC_URL=https://<machine>.<tailnet>.ts.net:8443` in `.env`.
 4. **Open it once on the phone** with the token: `https://<machine>.<tailnet>.ts.net:8443/?token=<your token>`. The link is posted to `#commands` on every start. The token is swapped for a 90-day signed cookie and removed from the address bar.
 5. **iPhone:** Share → **Add to Home Screen**, then open it **from the home-screen icon**. iOS only allows web notifications from an installed app (iOS 16.4+). **Android / desktop Chrome:** ⋮ → *Install app*.
-6. In the app, tap 🔔, pick what you want to be told about, and hit **Turn on notifications**, then **Send test**.
+6. In the app, tap the bell (top right), pick what you want to be told about, and hit **Enable notifications**, then **Send test**.
 
 Notification categories, per device:
 

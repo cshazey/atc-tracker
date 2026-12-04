@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0e13">
+<meta name="theme-color" content="#070b10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -17,83 +17,111 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 </head>
 <body>
+<!-- Icon set: line icons on a 24-unit grid, drawn for this app. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-traffic" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M21 15.5v-1.8l-7.6-4.6V4.2a1.4 1.4 0 0 0-2.8 0v4.9L3 13.7v1.8l7.6-2.3v4.6l-1.9 1.4V21l3.3-.9 3.3.9v-1.8l-1.9-1.4v-4.6z"/></symbol>
+    <symbol id="i-radio" viewBox="0 0 24 24"><path d="M3.5 14v-2a8.5 8.5 0 0 1 17 0v2"/><path d="M20.5 18.5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3.5 18.5a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2h-3z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0c0 6.5 2.5 8 2.5 8h-17S6 15.5 6 9"/><path d="M10.3 20.5a2 2 0 0 0 3.4 0"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5s7.5-3.6 7.5-9.5V5.2L12 2.5 4.5 5.2V12c0 5.9 7.5 9.5 7.5 9.5z"/><path d="M12 8v5M12 16h.01"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><path d="M9 3.5 3.5 6v14.5L9 18l6 2.5 5.5-2.5V3.5L15 6z"/><path d="M9 3.5V18M15 6v14.5"/></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5l4.5 4z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5l4.5 4z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></symbol>
+  </defs>
+</svg>
+
 <header id="top">
-  <div class="brand"><span id="dot" class="dot"></span><b>ATC Ops</b><span class="sub" id="status">connecting…</span></div>
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" stroke-width="1.6" opacity=".9"/>
+      <circle cx="16" cy="16" r="8" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".55"/>
+      <path d="M16 16 L26.5 8.4 A13 13 0 0 1 29 16 Z" fill="currentColor" opacity=".35"/>
+      <path d="M16 16 L26.5 8.4" stroke="currentColor" stroke-width="1.6"/>
+      <circle cx="22" cy="11" r="1.9" fill="#ffb020"/>
+    </svg>
+    <div class="wordmark"><b>ATC OPS</b><span class="ident">__ICAO__</span></div>
+  </div>
+  <div class="hstat"><span id="dot" class="dot"></span><span id="status">CONNECTING</span></div>
+  <div class="clocks" title="UTC and local time"><span id="clkZ">--:--Z</span><span id="clkL">--:--L</span></div>
   <div class="actions">
-    <button id="soundBtn" class="icon" title="Alert sound">🔕</button>
-    <button id="bellBtn" class="icon" title="Notifications">🔔</button>
+    <button id="soundBtn" class="ibtn" title="Alert sound" aria-label="Alert sound"><svg class="ic"><use href="#i-mute"/></svg></button>
+    <button id="bellBtn" class="ibtn" title="Notifications" aria-label="Notifications"><svg class="ic"><use href="#i-bell"/></svg></button>
   </div>
 </header>
-<div id="raBanner" class="ra hidden" data-tab="areas"></div>
+<div id="raBanner" class="ann hidden" role="status"></div>
 
 <main id="main">
   <div id="map"></div>
   <section id="panel">
     <nav id="tabs">
-      <button data-tab="aircraft" class="on">✈️<span>Aircraft</span><i id="cntAircraft"></i></button>
-      <button data-tab="radio">📻<span>Radio</span></button>
-      <button data-tab="alerts">🔔<span>Alerts</span><i id="cntAlerts"></i></button>
-      <button data-tab="areas">🛡️<span>Areas</span></button>
-      <button data-tab="map" class="mobile-only">🗺️<span>Map</span></button>
+      <button data-tab="traffic" class="on"><svg class="ic"><use href="#i-traffic"/></svg><span>Traffic</span><i id="cntTraffic"></i></button>
+      <button data-tab="radio"><svg class="ic"><use href="#i-radio"/></svg><span>Radio</span></button>
+      <button data-tab="alerts"><svg class="ic"><use href="#i-bell"/></svg><span>Alerts</span><i id="cntAlerts"></i></button>
+      <button data-tab="airspace"><svg class="ic"><use href="#i-shield"/></svg><span>Airspace</span><i id="cntAirspace" class="warn"></i></button>
+      <button data-tab="map" class="mobile-only"><svg class="ic"><use href="#i-map"/></svg><span>Map</span></button>
     </nav>
 
-    <div class="pane on" id="pane-aircraft">
-      <div id="interest"><div class="empty">Loading…</div></div>
-      <details id="allWrap"><summary>All aircraft in range <span id="allCount"></span></summary>
-        <input id="acFilter" class="filter" placeholder="Filter callsign, rego or type">
-        <div id="all"></div>
-      </details>
+    <div class="pane on" id="pane-traffic">
+      <div id="selWrap"></div>
+      <div class="sec-h"><span>Traffic of interest</span><span id="intCount" class="cnt"></span></div>
+      <div id="interest"><div class="empty">Loading traffic</div></div>
+      <div class="sec-h"><span>All traffic in range</span><span id="allCount" class="cnt"></span></div>
+      <label class="search"><svg class="ic"><use href="#i-search"/></svg><input id="acFilter" placeholder="Filter by callsign, registration or type" autocomplete="off"></label>
+      <div id="all"></div>
     </div>
 
     <div class="pane" id="pane-radio">
       <div class="toolbar">
         <div id="stations" class="chips"></div>
-        <label class="toggle"><input type="checkbox" id="alertsOnly"> alerts only</label>
+        <div class="seg" id="tierSeg"><button data-tier="all" class="on">All calls</button><button data-tier="flag">Flagged</button></div>
       </div>
-      <input id="radioSearch" class="filter" placeholder="Search transcripts (callsign, place, word)">
-      <div id="notes"><div class="empty">Listening…</div></div>
+      <label class="search"><svg class="ic"><use href="#i-search"/></svg><input id="radioSearch" placeholder="Search transcripts" autocomplete="off"></label>
+      <div id="notes"><div class="empty">Listening</div></div>
     </div>
 
     <div class="pane" id="pane-alerts">
-      <div class="toolbar">
-        <div id="alertCats" class="chips"></div>
-      </div>
-      <div id="alerts"><div class="empty">Nothing yet. Emergencies, military aircraft, restricted-area NOTAMs and flagged radio calls appear here.</div></div>
+      <div class="toolbar"><div id="alertCats" class="chips"></div></div>
+      <div id="alerts"><div class="empty">No alerts yet. Emergencies, military traffic, restricted-area NOTAMs and flagged radio calls are listed here.</div></div>
     </div>
 
-    <div class="pane" id="pane-areas">
-      <h2>Restricted areas</h2>
-      <div id="ra"><div class="empty">Waiting for NAIPS…</div></div>
-      <h2>Watched airspace</h2>
-      <div id="zones"><div class="empty">Loading zones…</div></div>
-      <footer>
-        Zone shapes are approximate and not for navigation. Restricted-area status from NAIPS.<br>
-        Aircraft data from <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a>,
-        used under their personal non-commercial terms. Detail on
-        <a href="https://globe.adsbexchange.com/" target="_blank" rel="noopener">globe.adsbexchange.com</a>.
+    <div class="pane" id="pane-airspace">
+      <div class="sec-h"><span>Restricted areas</span><span id="raSrc" class="cnt"></span></div>
+      <div id="ra"><div class="empty">Waiting for NAIPS</div></div>
+      <div id="raWins"></div>
+      <div class="sec-h"><span>Watched airspace</span></div>
+      <div id="zones"><div class="empty">Loading zones</div></div>
+      <footer class="legal">
+        Zone outlines are approximate and not for navigation. Restricted-area status from NAIPS.
+        Aircraft data from <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a> under its personal,
+        non-commercial terms. Map tiles &copy; Esri.
       </footer>
     </div>
   </section>
 </main>
 
-<div id="sheet" class="sheet hidden">
+<div id="sheet" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
   <div class="sheet-card">
-    <button class="close" id="sheetClose">✕</button>
-    <h3>Notifications</h3>
+    <div class="sheet-h"><h3 id="sheetTitle">Notifications</h3>
+      <button class="ibtn" id="sheetClose" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <p id="pushIntro" class="muted"></p>
-    <div id="pushCats"></div>
+    <div id="pushCats" class="switches"></div>
     <div class="row">
-      <button id="pushOn" class="primary">Turn on notifications</button>
-      <button id="pushTest">Send test</button>
-      <button id="pushOff">Turn off</button>
+      <button id="pushOn" class="btn primary">Enable notifications</button>
+      <button id="pushTest" class="btn">Send test</button>
+      <button id="pushOff" class="btn ghost">Turn off</button>
     </div>
-    <p id="pushMsg" class="muted"></p>
-    <h3>Install</h3>
+    <p id="pushMsg" class="msg"></p>
+    <h4>Install on this device</h4>
     <p class="muted" id="installHelp"></p>
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="alert"></div>
 
 <script>
 window.ATC = {lat: __LAT__, lon: __LON__, icao: "__ICAO__", markerv: "__MARKERV__"};

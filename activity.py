@@ -20,9 +20,23 @@ from __future__ import annotations
 
 import collections
 import itertools
+import re
 import threading
 import time
 from typing import Callable, Optional
+
+# Emoji suit Discord; the web app and phone notifications use their own
+# icons and colour code, so feed text is stored without them.
+_PICTO = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF"
+                    "\u23E9-\u23FA\uFE0F\u200D\u20E3]")
+
+
+def plain(text: str) -> str:
+    """Text without emoji, tidied: "🛡 📅 R638 …" -> "R638 …"."""
+    text = _PICTO.sub("", text or "")
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return re.sub(r"^[\s·—-]+", "", text).strip()
+
 
 LEVEL_INFO = 0
 LEVEL_NOTABLE = 1
@@ -57,7 +71,7 @@ class ActivityFeed:
                     cutoff = now - 3600
                     self._recent_keys = {k: v for k, v in self._recent_keys.items() if v > cutoff}
             item = {"id": next(self._ids), "at": now, "category": category,
-                    "title": title, "body": body, "level": int(level),
+                    "title": plain(title), "body": plain(body), "level": int(level),
                     "hex": hex_, "url": url}
             self._items.append(item)
             listeners = list(self._listeners)
