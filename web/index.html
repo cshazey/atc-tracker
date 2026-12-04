@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0e13">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="ATC Ops">
+<title>ATC Ops — __ICAO__</title>
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="app.css?v=__ASSETV__">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body>
+<header id="top">
+  <div class="brand"><span id="dot" class="dot"></span><b>ATC Ops</b><span class="sub" id="status">connecting…</span></div>
+  <div class="actions">
+    <button id="soundBtn" class="icon" title="Alert sound">🔕</button>
+    <button id="bellBtn" class="icon" title="Notifications">🔔</button>
+  </div>
+</header>
+<div id="raBanner" class="ra hidden" data-tab="areas"></div>
+
+<main id="main">
+  <div id="map"></div>
+  <section id="panel">
+    <nav id="tabs">
+      <button data-tab="aircraft" class="on">✈️<span>Aircraft</span><i id="cntAircraft"></i></button>
+      <button data-tab="radio">📻<span>Radio</span></button>
+      <button data-tab="alerts">🔔<span>Alerts</span><i id="cntAlerts"></i></button>
+      <button data-tab="areas">🛡️<span>Areas</span></button>
+      <button data-tab="map" class="mobile-only">🗺️<span>Map</span></button>
+    </nav>
+
+    <div class="pane on" id="pane-aircraft">
+      <div id="interest"><div class="empty">Loading…</div></div>
+      <details id="allWrap"><summary>All aircraft in range <span id="allCount"></span></summary>
+        <input id="acFilter" class="filter" placeholder="Filter callsign, rego or type">
+        <div id="all"></div>
+      </details>
+    </div>
+
+    <div class="pane" id="pane-radio">
+      <div class="toolbar">
+        <div id="stations" class="chips"></div>
+        <label class="toggle"><input type="checkbox" id="alertsOnly"> alerts only</label>
+      </div>
+      <input id="radioSearch" class="filter" placeholder="Search transcripts (callsign, place, word)">
+      <div id="notes"><div class="empty">Listening…</div></div>
+    </div>
+
+    <div class="pane" id="pane-alerts">
+      <div class="toolbar">
+        <div id="alertCats" class="chips"></div>
+      </div>
+      <div id="alerts"><div class="empty">Nothing yet. Emergencies, military aircraft, restricted-area NOTAMs and flagged radio calls appear here.</div></div>
+    </div>
+
+    <div class="pane" id="pane-areas">
+      <h2>Restricted areas</h2>
+      <div id="ra"><div class="empty">Waiting for NAIPS…</div></div>
+      <h2>Watched airspace</h2>
+      <div id="zones"><div class="empty">Loading zones…</div></div>
+      <footer>
+        Zone shapes are approximate and not for navigation. Restricted-area status from NAIPS.<br>
+        Aircraft data from <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a>,
+        used under their personal non-commercial terms. Detail on
+        <a href="https://globe.adsbexchange.com/" target="_blank" rel="noopener">globe.adsbexchange.com</a>.
+      </footer>
+    </div>
+  </section>
+</main>
+
+<div id="sheet" class="sheet hidden">
+  <div class="sheet-card">
+    <button class="close" id="sheetClose">✕</button>
+    <h3>Notifications</h3>
+    <p id="pushIntro" class="muted"></p>
+    <div id="pushCats"></div>
+    <div class="row">
+      <button id="pushOn" class="primary">Turn on notifications</button>
+      <button id="pushTest">Send test</button>
+      <button id="pushOff">Turn off</button>
+    </div>
+    <p id="pushMsg" class="muted"></p>
+    <h3>Install</h3>
+    <p class="muted" id="installHelp"></p>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+window.ATC = {lat: __LAT__, lon: __LON__, icao: "__ICAO__", markerv: "__MARKERV__"};
+</script>
+<script src="app.js?v=__ASSETV__"></script>
+</body>
+</html>

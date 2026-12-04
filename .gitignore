@@ -29,3 +29,11 @@ data/*.db-shm
 # Restricted-area watch state (last known active/inactive per area).
 data/ra_state.json
 data/ra_state.json.tmp
+
+# NOTAM schedule memory, web push keys and subscribed devices.
+data/ra_schedule.json
+data/ra_schedule.json.tmp
+data/vapid_private.pem
+data/vapid_private.pem.tmp
+data/push_subscriptions.json
+data/push_subscriptions.json.tmp

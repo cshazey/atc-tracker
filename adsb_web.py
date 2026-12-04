@@ -1,435 +1,225 @@
-"""Read-only web dashboard for the live ADS-B picture.
+"""The ATC Ops web app: live map, aircraft of interest, radio, alerts,
+restricted areas — installable on a phone's home screen, with push
+notifications.
 
-A single page plus a handful of JSON endpoints, served from the poller's
-in-memory track store by the standard library's HTTP server. No new dependencies: this
-project runs on requests and stdlib, and adding a web framework to draw one map
-would be out of proportion.
+Served from memory by the standard library's HTTP server. No web framework:
+this project runs on requests and stdlib, and one app does not justify one.
 
 Security posture, because this is the one component that listens on a socket:
 
-  * GET and HEAD only. There is no route that changes anything.
-  * No filesystem serving at all — the page is a module-level string, so there
-    is no path-traversal surface to get wrong.
-  * Unknown paths 404 rather than falling through to anything.
-  * Optional shared-secret token via ADSB_WEB_TOKEN.
-  * Bound to 127.0.0.1 by default.
+  * Bound to 127.0.0.1 by default; ADSB_WEB_BIND=tailscale adds this host's
+    Tailnet address and nothing else.
+  * ADSB_WEB_TOKEN is a shared secret. Opening the app once with ?token=…
+    swaps it for a signed session cookie (HttpOnly, SameSite=Lax) and
+    redirects to a clean URL, so the token does not sit in the address bar,
+    history or a screenshot. Sessions are HMACs keyed off the token, so
+    changing ADSB_WEB_TOKEN signs every device out.
+  * The installed home-screen app has its own cookie jar on iPhone, so the
+    web manifest's start_url carries a session (not the token) — only when
+    the manifest is fetched by an already signed-in browser.
+  * No filesystem serving: a fixed whitelist of routes maps to files read
+    once from web/ at startup. There is no path-traversal surface.
+  * The only state-changing routes are four POSTs under api/push/, for
+    subscribing this device to notifications. They need a session, a JSON
+    body under 16 KB, and a same-origin Origin header — a cross-site form
+    can do none of those.
+  * Unknown paths 404. Strict CSP, no framing, no referrer.
 
 ADSB_WEB_BIND takes a literal address, or the word "tailscale". The latter is
 the setting worth using: it listens on this host's 100.x Tailnet address AND on
 loopback, and on nothing else — reachable from your other devices, invisible to
 whatever network the machine happens to be plugged into. 0.0.0.0 still works if
 you want it, with a warning at startup.
+
+HTTPS (needed for the home-screen app's notifications) comes from Tailscale:
+`tailscale serve --bg --https=8443 http://127.0.0.1:8099` — see the README.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
 import socket
+import struct
 import subprocess
 import threading
+import time
+import zlib
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import activity
 import config
 
-_PAGE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gold Coast air picture</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-         background:#10141a; color:#e6edf3; }
-  #map { position:absolute; inset:0 340px 0 0; background:#0b0e13; }
-  #side { position:absolute; top:0; right:0; bottom:0; width:340px; overflow-y:auto;
-          border-left:1px solid #232a34; padding:14px; }
-  h1 { font-size:15px; margin:0 0 2px; letter-spacing:.2px; }
-  .sub { color:#8b98a8; font-size:12px; margin-bottom:14px; }
-  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em;
-       color:#8b98a8; margin:18px 0 6px; }
-  .ac { border:1px solid #232a34; border-left-width:3px; border-radius:6px;
-        padding:7px 9px; margin-bottom:6px; background:#161b23; }
-  .ac.mil { border-left-color:#e67e22; }
-  .ac.prob { border-left-color:#8b98a8; }
-  .ac.spec { border-left-color:#3498db; }
-  .ac.watch { border-left-color:#ff2d95; }
-  .ac.emg { border-left-color:#ff3b30; background:#1d1618; }
-  .ac.zone { background:#1d1618; }
-  .ac { cursor:pointer; }
-  .ac .cs { font-weight:600; }
-  .ac .meta { color:#8b98a8; font-size:12px; }
-  .ac .why { color:#6f7d8d; font-size:11px; margin-top:3px; }
-  .ac .heard { color:#9fd0ff; font-size:11px; margin-top:3px; }
-  .zn { border:1px solid #232a34; border-radius:6px; padding:6px 9px; margin-bottom:6px;
-        background:#141a22; border-left:3px solid var(--c); }
-  .zn .nm { font-weight:600; } .zn .al { color:#6f7d8d; font-size:11px; float:right; }
-  .zn .oc { font-size:12px; color:#dbe5ef; margin-top:3px; }
-  .zn .in { font-size:12px; color:#f1c40f; }
-  .zn .clr { font-size:12px; color:#6f7d8d; font-style:italic; }
-  .tag { display:inline-block; font-size:10px; padding:0 4px; border-radius:3px;
-         background:#2a3340; color:#cdd9e5; margin-left:3px; }
-  .chip { display:inline-block; font-size:11px; padding:0 5px; border-radius:3px;
-          background:#1f3a55; color:#9fd0ff; margin:2px 3px 0 0; cursor:default; }
-  .chip.ln { background:#3a2a55; color:#d5b8ff; cursor:pointer; }
-  .empty { color:#6f7d8d; font-style:italic; font-size:13px; }
-  a { color:#58a6ff; }
-  footer { margin-top:22px; padding-top:12px; border-top:1px solid #232a34;
-           color:#6f7d8d; font-size:11px; }
-  .leaflet-container { background:#0b0e13; }
-  .plane { font-size:19px; line-height:19px; text-shadow:0 0 4px #000; }
-  .note { border-left:3px solid #4d94d6; background:#141a22; border-radius:5px;
-          padding:5px 8px; margin-bottom:5px; font-size:12px; }
-  .note.int { border-left-color:#e67e22; }
-  .note.emg { border-left-color:#e74c3c; background:#1d1618; }
-  .note .st { font-weight:600; color:#9fb3c8; }
-  .note .tm { color:#6f7d8d; float:right; font-size:11px; }
-  .note .mil { color:#e67e22; font-size:11px; margin-left:4px; }
-  .note .tx { display:block; margin-top:2px; color:#dbe5ef; }
-  .ev { font-size:12px; color:#aab7c6; padding:3px 1px; border-bottom:1px solid #1b212b; }
-  .ev .tm { color:#6f7d8d; }
-  .ev b { color:#dbe5ef; }
-  @media (max-width: 720px) {
-    #map { inset:0 0 45% 0; } #side { top:55%; width:100%; border-left:none;
-    border-top:1px solid #232a34; }
-  }
-</style>
-</head>
-<body>
-<div id="map"></div>
-<div id="side">
-  <h1>Gold Coast air picture</h1>
-  <div class="sub" id="status">connecting…</div>
-  <h2>Airspace watch</h2><div id="zones"><div class="empty">Loading zones…</div></div>
-  <h2>Watch feed</h2><div id="watch"><div class="empty">Nothing flagged yet.</div></div>
-  <h2>Latest ATC</h2><div id="notes"><div class="empty">Listening…</div></div>
-  <h2>Military &amp; notable</h2><div id="mil"></div>
-  <h2>All airborne</h2><div id="all"></div>
-  <h2>Recent activity</h2><div id="events"><div class="empty">Nothing yet.</div></div>
-  <footer>
-    Zone shapes are approximate and not for navigation.<br>
-    Data from <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a>,
-    used under their personal non-commercial terms.<br>
-    Aircraft detail on <a href="https://globe.adsbexchange.com/" target="_blank"
-    rel="noopener">globe.adsbexchange.com</a>.
-  </footer>
-</div>
-<script>
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
-const q = p => p + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '');
+_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_ASSETS = {
+    # route -> (file in web/, content type)
+    "app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "app.css": ("app.css", "text/css; charset=utf-8"),
+    "sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+}
+_asset_cache: dict = {}
+_asset_lock = threading.Lock()
 
-const map = L.map('map').setView([__LAT__, __LON__], 10);
-L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-  attribution: '&copy; OpenStreetMap, &copy; CARTO', maxZoom: 18
-}).addTo(map);
+_COOKIE = "atc_session"
+_MAX_BODY = 16 * 1024
 
-// Watched airspace zones, redrawn when one is toggled on or off.
-const zoneLayer = L.layerGroup().addTo(map);
-let zoneSig = '';
-async function loadZones() {
-  try {
-    const r = await fetch(q('/api/zones'));
-    if (!r.ok) return;
-    const zones = await r.json();
-    const sig = JSON.stringify(zones.map(z => [z.id, z.enabled]));
-    if (sig === zoneSig) return;
-    zoneSig = sig;
-    zoneLayer.clearLayers();
-    for (const z of zones) {
-      if (!z.enabled) continue;
-      L.polygon(z.outline, {color: z.color, weight: 1.5, fillOpacity: 0.06,
-        dashArray: z.kind === 'ring' ? '2,6' : '5,5'})
-        .addTo(zoneLayer).bindTooltip(`${esc(z.name)} · ${esc(z.alt)}`);
-    }
-  } catch (e) {}
-}
-L.circleMarker([__LAT__, __LON__], {radius:5, color:'#58a6ff', fillOpacity:1})
-  .addTo(map).bindTooltip('__ICAO__');
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://unpkg.com; "
+    "style-src 'self' 'unsafe-inline' https://unpkg.com; "
+    "img-src 'self' data: blob: https://server.arcgisonline.com https://unpkg.com; "
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
 
-// Aircraft silhouettes, so a C-17 looks like a C-17. Shapes come from
-// tar1090 (the same set globe.adsbexchange.com draws) and are fetched once.
-// The rendering below mirrors tar1090's own svgShapeToSVG: stroke width is
-// scaled per shape, paths are drawn with paint-order:stroke so the outline
-// sits behind the fill, and accent paths are drawn thinner on top.
-let MARKERS = null;
-fetch(q('/api/markers') + (q('/api/markers').includes('?') ? '&' : '?') + 'v=__MARKERV__')
-  .then(r => r.json()).then(m => { MARKERS = m; refreshIcons(); })
-  .catch(() => {});
 
-function shapeFor(a) {
-  if (!MARKERS) return null;
-  let entry = (a.type && MARKERS.typeDesignators[a.type])
-           || (a.category && MARKERS.categories[a.category])
-           || MARKERS.default;
-  const shape = MARKERS.shapes[entry[0]];
-  return shape ? {shape, scale: entry[1] || 1} : null;
-}
-function svgIcon(a, colour) {
-  const s = shapeFor(a);
-  if (!s) return null;
-  const sh = s.shape, scale = s.scale;
-  if (sh.svg) return null;                 // a few shapes ship raw markup; skip those
-  const sw = 1.2 * (sh.strokeScale || 1);
-  const w = sh.w * scale, h = sh.h * scale;
-  let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${sh.viewBox}" `
-          + `width="${w}" height="${h}">`
-          + (sh.transform ? `<g transform="${sh.transform}">` : '<g>');
-  for (const d of [].concat(sh.path || []))
-    svg += `<path paint-order="stroke" fill="${colour}" stroke="#0b0e13" `
-         + `stroke-width="${2 * sw}" d="${d}"/>`;
-  for (const d of [].concat(sh.accent || []))
-    svg += `<path fill="none" stroke="#0b0e13" stroke-opacity="0.55" `
-         + `stroke-width="${0.6 * (sh.accentMult || 1) * sw}" d="${d}"/>`;
-  return {html: svg + '</g></svg>', w, h, noRotate: !!sh.noRotate};
-}
+def _read_asset(name: str) -> bytes:
+    with _asset_lock:
+        if name not in _asset_cache:
+            try:
+                with open(os.path.join(_WEB_DIR, name), "rb") as fh:
+                    _asset_cache[name] = fh.read()
+            except OSError:
+                _asset_cache[name] = b""
+        return _asset_cache[name]
 
-let markers = {};
-let trails = {};
-let vectors = {};
-const ROLE_COLOUR = {emergency:'#ff3b30', watch:'#ff2d95', military:'#e67e22',
-  special:'#3498db', probable:'#c9d1d9', notable:'#b48ead', anon_fast:'#f1c40f'};
-const ROLE_ORDER = ['emergency','watch','military','special','probable','notable','anon_fast'];
-function topRole(a) {
-  const roles = a.roles || [];
-  return ROLE_ORDER.find(r => roles.includes(r)) || '';
-}
-function colourFor(a) {
-  return ROLE_COLOUR[topRole(a)] || '#4d94d6';
-}
-function trailStyle(a) {
-  const flagged = !!topRole(a);
-  return {color: colourFor(a),
-          weight: flagged ? (a.in_zone ? 3 : 2.5) : 1.5,
-          opacity: flagged ? (a.in_zone ? 0.9 : 0.6) : 0.3};
-}
-// Dead-reckoned 3-minute vector for flagged aircraft — the same straight-line
-// projection the tracker uses for its predicted-entry alerts.
-function vectorFor(a) {
-  if (!topRole(a) || !a.gs_kt || a.gs_kt < 60 || a.track_deg == null || a.on_ground) return null;
-  const d = a.gs_kt * 3 / 60, t = a.track_deg * Math.PI / 180;
-  return [[a.lat, a.lon], [a.lat + d * Math.cos(t) / 60,
-          a.lon + d * Math.sin(t) / (60 * Math.cos(a.lat * Math.PI / 180))]];
-}
-function esc(s) {
-  return (s == null ? '' : String(s)).replace(/[&<>"]/g,
-    m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
-}
-function fmtTime(epoch) {
-  try { return new Date(epoch * 1000)
-    .toLocaleTimeString('en-AU', {hour:'2-digit', minute:'2-digit'}); }
-  catch (e) { return ''; }
-}
-function icon(a) {
-  const colour = colourFor(a);
-  const rot = a.track_deg || 0;
-  const built = svgIcon(a, colour);
-  if (built) {
-    // Rotate a wrapper rather than the SVG so the icon anchor stays centred.
-    const box = Math.ceil(Math.max(built.w, built.h));
-    return L.divIcon({className:'', iconSize:[box, box], iconAnchor:[box/2, box/2],
-      html:`<div style="width:${box}px;height:${box}px;display:flex;`
-         + `align-items:center;justify-content:center;`
-         + `transform:rotate(${built.noRotate ? 0 : rot}deg)">${built.html}</div>`});
-  }
-  return L.divIcon({className:'', iconSize:[19,19], iconAnchor:[9,9],
-    html:`<div class="plane" style="color:${colour};transform:rotate(${rot}deg)">&#9992;</div>`});
-}
-// Shapes arrive after the first poll, so redraw once they land.
-let lastAircraft = [];
-function refreshIcons() {
-  for (const a of lastAircraft) if (markers[a.hex]) markers[a.hex].setIcon(icon(a));
-}
-function name(a) { return a.ident || a.reg || a.hex.toUpperCase(); }
-function label(a) {
-  const alt = a.on_ground ? 'on the ground'
-            : (a.alt_ft != null ? a.alt_ft.toLocaleString() + ' ft' : '? ft');
-  const h = a.heard;
-  return `<b>${esc(name(a))}</b><br>`
-       + `${esc(a.desc || a.type || 'unidentified')}<br>${alt}`
-       + (a.gs_kt ? ` &middot; ${Math.round(a.gs_kt)} kt` : '')
-       + ((a.zone_names || []).length ? `<br>🛡 In ${esc(a.zone_names.join(', '))}` : '')
-       + ((a.roles || []).length ? `<br>${esc(a.roles.join(' · '))}` : '')
-       + (a.reasons ? `<br><i>${esc(a.reasons)}</i>` : '')
-       + (h ? `<br>📻 ${esc(h.icao)} ${fmtTime(h.at)}: “${esc(h.text)}”` : '')
-       + `<br><a href="${esc(a.url)}" target="_blank" rel="noopener">globe.adsbexchange.com</a>`;
-}
-function card(a) {
-  const role = topRole(a);
-  const cls = {emergency:'emg', watch:'watch', military:'mil', special:'spec',
-               probable:'prob'}[role] || '';
-  const alt = a.on_ground ? 'ground'
-            : (a.alt_ft != null ? a.alt_ft.toLocaleString() + ' ft' : '?');
-  const dist = a.dist_nm != null ? `${a.dist_nm.toFixed(0)} nm` : '';
-  const zones = (a.zone_names || []).map(z => `<span class="tag">${esc(z)}</span>`).join('');
-  const h = a.heard;
-  return `<div class="ac ${cls} ${a.in_zone && role ? 'zone' : ''}" data-hex="${esc(a.hex)}">`
-    + `<span class="cs">${esc(name(a))}</span>${zones}
-    <span class="meta"> ${esc(a.type || '?')} &middot; ${alt}
-    ${a.gs_kt ? '&middot; ' + Math.round(a.gs_kt) + ' kt' : ''} ${dist ? '&middot; ' + dist : ''}</span>
-    ${a.reasons ? `<div class="why">${esc(a.reasons)}</div>` : ''}
-    ${h ? `<div class="heard">📻 ${esc(h.icao)} ${fmtTime(h.at)}: ${esc(h.text)}</div>` : ''}</div>`;
-}
-function focus(hex) {
-  const m = markers[hex];
-  if (!m) return;
-  map.setView(m.getLatLng(), Math.max(map.getZoom(), 11));
-  m.openPopup();
-}
-document.addEventListener('click', e => {
-  const el = e.target.closest('[data-hex]');
-  if (el && el.dataset.hex) focus(el.dataset.hex);
-});
-function fill(id, rows, empty) {
-  document.getElementById(id).innerHTML = rows.length
-    ? rows.map(card).join('') : `<div class="empty">${empty}</div>`;
-}
-function fillZones(zones) {
-  const el = document.getElementById('zones');
-  if (!zones.length) { el.innerHTML = '<div class="empty">No zones enabled.</div>'; return; }
-  el.innerHTML = zones.map(z => {
-    const occ = z.occupants.map(a =>
-      `<span class="chip ln" data-hex="${esc(a.hex)}">${esc(name(a))}`
-      + ` <small>${esc(topRole(a))}</small></span>`).join('');
-    const inc = z.incoming.map(i =>
-      `<div class="in" data-hex="${esc(i.hex)}">↘ ${esc(i.label)} inbound ~`
-      + `${Math.max(1, Math.round((i.eta_sec || 0) / 60))} min</div>`).join('');
-    return `<div class="zn" style="--c:${esc(z.color)}"><span class="al">${esc(z.alt)}`
-      + ` · ${z.count} ac</span><span class="nm">${esc(z.name)}</span>`
-      + (occ || inc ? `<div class="oc">${occ}</div>${inc}` : '<div class="clr">clear</div>')
-      + `</div>`;
-  }).join('');
-}
-async function tick() {
-  try {
-    const r = await fetch(q('/api/aircraft'));
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const d = await r.json();
-    lastAircraft = d.all;
-    const seen = new Set();
-    for (const a of d.all) {
-      if (a.lat == null) continue;
-      seen.add(a.hex);
-      if (markers[a.hex]) {
-        markers[a.hex].setLatLng([a.lat, a.lon]).setIcon(icon(a))
-          .setPopupContent(label(a));
-      } else {
-        markers[a.hex] = L.marker([a.lat, a.lon], {icon: icon(a)})
-          .addTo(map).bindPopup(label(a));
-      }
-      // Breadcrumb flight path. Drawn under the markers so the aircraft glyph
-      // always sits on top of its own trail.
-      const tr = a.trail || [];
-      if (tr.length >= 2) {
-        if (trails[a.hex]) trails[a.hex].setLatLngs(tr).setStyle(trailStyle(a));
-        else trails[a.hex] = L.polyline(tr, trailStyle(a)).addTo(map);
-      } else if (trails[a.hex]) {
-        map.removeLayer(trails[a.hex]); delete trails[a.hex];
-      }
-      const vec = vectorFor(a);
-      if (vec) {
-        const st = {color: colourFor(a), weight: 1.5, opacity: 0.8, dashArray: '3,5'};
-        if (vectors[a.hex]) vectors[a.hex].setLatLngs(vec).setStyle(st);
-        else vectors[a.hex] = L.polyline(vec, st).addTo(map);
-      } else if (vectors[a.hex]) {
-        map.removeLayer(vectors[a.hex]); delete vectors[a.hex];
-      }
-    }
-    for (const hex of Object.keys(markers)) {
-      if (!seen.has(hex)) {
-        map.removeLayer(markers[hex]); delete markers[hex];
-        if (trails[hex]) { map.removeLayer(trails[hex]); delete trails[hex]; }
-        if (vectors[hex]) { map.removeLayer(vectors[hex]); delete vectors[hex]; }
-      }
-    }
-    fill('mil', d.military, 'Nothing military or unusual in range.');
-    fillZones(d.zones || []);
-    fill('all', d.all, 'Nothing airborne in range.');
-    document.getElementById('status').textContent =
-      `${d.tracks} aircraft in range · ${d.military.length} military · `
-      + `${(d.zoned || []).length} flagged in zones · ${d.source} · `
-      + new Date().toLocaleTimeString('en-AU');
-  } catch (e) {
-    document.getElementById('status').textContent = 'lost contact with the tracker: ' + e.message;
-  }
-}
-const EV_ICON = {appeared:'📡', disappeared:'🔇', zone_enter:'🎯', zone_exit:'↗️',
-  zone_predict:'⏱️', departure:'🛫', inbound:'🛬', landed:'🛬', emergency:'🚨',
-  position:'🎯', radio:'📻'};
 
-async function tickNotes() {
-  try {
-    const r = await fetch(q('/api/notes'));
-    if (!r.ok) return;
-    const notes = await r.json();
-    const el = document.getElementById('notes');
-    if (!notes.length) { el.innerHTML = '<div class="empty">No radio calls yet.</div>'; return; }
-    el.innerHTML = notes.map(n => {
-      const cls = n.tier >= 2 ? 'emg' : (n.tier >= 1 ? 'int' : '');
-      const mil = (n.military && n.military.length)
-        ? `<span class="mil">🎖 ${esc(n.military.join(', '))}</span>` : '';
-      const chips = (n.callsigns || []).map(c => c.hex
-        ? `<span class="chip ln" data-hex="${esc(c.hex)}" title="show on map">${esc(c.callsign)} → ✈</span>`
-        : `<span class="chip">${esc(c.callsign)}</span>`).join('');
-      return `<div class="note ${cls}"><span class="tm">${fmtTime(n.at)}</span>`
-        + `<span class="st">${esc(n.icao)}</span>${mil}`
-        + `<span class="tx">${esc(n.text)}</span>${chips}</div>`;
-    }).join('');
-  } catch (e) {}
-}
-
-async function tickWatch() {
-  try {
-    const r = await fetch(q('/api/watch'));
-    if (!r.ok) return;
-    const items = await r.json();
-    const el = document.getElementById('watch');
-    if (!items.length) { el.innerHTML = '<div class="empty">Nothing flagged yet.</div>'; return; }
-    el.innerHTML = items.slice(0, 20).map(e =>
-      `<div class="ev" ${e.hex ? `data-hex="${esc(e.hex)}" style="cursor:pointer"` : ''}>`
-      + `<span class="tm">${fmtTime(e.at)}</span> ${EV_ICON[e.kind] || '✈️'} `
-      + `<b>${esc(e.title)}</b> ${esc(e.detail)}</div>`
-    ).join('');
-  } catch (e) {}
-}
-
-async function tickEvents() {
-  try {
-    const r = await fetch(q('/api/events'));
-    if (!r.ok) return;
-    const evs = await r.json();
-    const el = document.getElementById('events');
-    if (!evs.length) { el.innerHTML = '<div class="empty">Nothing yet.</div>'; return; }
-    el.innerHTML = evs.slice(0, 15).map(e =>
-      `<div class="ev"><span class="tm">${fmtTime(e.at)}</span> ${EV_ICON[e.kind] || '✈️'} `
-      + `<b>${esc(e.ident || e.hex.toUpperCase())}</b> ${esc(e.detail || e.kind)}</div>`
-    ).join('');
-  } catch (e) {}
-}
-
-tick(); setInterval(tick, 5000);
-loadZones(); setInterval(loadZones, 60000);
-tickWatch(); setInterval(tickWatch, 8000);
-tickNotes(); setInterval(tickNotes, 7000);
-tickEvents(); setInterval(tickEvents, 9000);
-</script>
-</body>
-</html>
-"""
+def _asset_version() -> str:
+    if "_v" not in _asset_cache:
+        h = hashlib.sha1()
+        for name in ("index.html", "app.js", "app.css"):
+            h.update(_read_asset(name))
+        _asset_cache["_v"] = h.hexdigest()[:10]
+    return _asset_cache["_v"]
 
 
 def _render_page() -> bytes:
     return (
-        _PAGE.replace("__LAT__", f"{config.ADSB_HOME_LAT}")
+        _read_asset("index.html").decode("utf-8")
+        .replace("__LAT__", f"{config.ADSB_HOME_LAT}")
         .replace("__LON__", f"{config.ADSB_HOME_LON}")
         .replace("__ICAO__", config.ADSB_HOME_ICAO)
         .replace("__MARKERV__", _marker_version())
+        .replace("__ASSETV__", _asset_version())
     ).encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+def _session_key() -> bytes:
+    return hashlib.sha256(("atc-web-session:" + config.ADSB_WEB_TOKEN).encode()).digest()
+
+
+def make_session(now: float = None) -> str:
+    exp = int((now or time.time()) + config.WEB_SESSION_DAYS * 86400)
+    sig = hmac.new(_session_key(), f"v1.{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+    return f"v1.{exp}.{sig}"
+
+
+def check_session(token: str, now: float = None) -> bool:
+    try:
+        ver, exp, sig = (token or "").split(".")
+        if ver != "v1" or int(exp) < (now or time.time()):
+            return False
+    except ValueError:
+        return False
+    want = hmac.new(_session_key(), f"v1.{exp}".encode(), hashlib.sha256).hexdigest()[:40]
+    return hmac.compare_digest(want, sig)
+
+
+# ---------------------------------------------------------------------------
+# Icons (drawn here, so there are no binary files to keep in the repo)
+# ---------------------------------------------------------------------------
+
+_ICON_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<rect width="64" height="64" rx="14" fill="#0b0e13"/>
+<g fill="none" stroke="#1f6feb" stroke-width="2.2"><circle cx="32" cy="32" r="24"/>
+<circle cx="32" cy="32" r="15" opacity=".7"/><circle cx="32" cy="32" r="6" opacity=".5"/></g>
+<path d="M32 32 L52 18 A24 24 0 0 1 56 32 Z" fill="#1f6feb" opacity=".35"/>
+<circle cx="44" cy="22" r="4.2" fill="#e67e22"/></svg>"""
+
+
+def _png(size: int) -> bytes:
+    """The same radar icon as a PNG (iOS wants PNG for the home screen)."""
+    import math
+    bg, ring, blip = (11, 14, 19), (31, 111, 235), (230, 126, 34)
+    c = size / 2.0
+    rows = []
+    rings = ((0.375 * size, 1.0), (0.234 * size, 0.7), (0.094 * size, 0.5))
+    lw = max(1.0, size * 0.034)
+    bx, by, br = size * 0.6875, size * 0.34375, size * 0.066
+    corner = size * 0.22
+    sweep_a, sweep_b = math.atan2(-14, 20), 0.0      # wedge from 35° above E to E
+    for y in range(size):
+        row = bytearray(b"\x00")
+        for x in range(size):
+            px, py = x + 0.5, y + 0.5
+            # rounded-square mask
+            dx = max(corner - px, 0, px - (size - corner))
+            dy = max(corner - py, 0, py - (size - corner))
+            outside = (dx * dx + dy * dy) ** 0.5 - corner
+            alpha = max(0.0, min(1.0, 0.5 - outside))
+            r, g, b = bg
+            d = ((px - c) ** 2 + (py - c) ** 2) ** 0.5
+            ang = math.atan2(py - c, px - c)
+            if d < 0.375 * size and sweep_a <= ang <= sweep_b:
+                r, g, b = (int(r + (ring[0] - r) * 0.35), int(g + (ring[1] - g) * 0.35),
+                           int(b + (ring[2] - b) * 0.35))
+            for rad, op in rings:
+                k = max(0.0, min(1.0, lw / 2 + 0.5 - abs(d - rad))) * op
+                if k:
+                    r, g, b = (int(r + (ring[0] - r) * k), int(g + (ring[1] - g) * k),
+                               int(b + (ring[2] - b) * k))
+            kb = max(0.0, min(1.0, br + 0.5 - ((px - bx) ** 2 + (py - by) ** 2) ** 0.5))
+            if kb:
+                r, g, b = (int(r + (blip[0] - r) * kb), int(g + (blip[1] - g) * kb),
+                           int(b + (blip[2] - b) * kb))
+            row += bytes((r, g, b, int(255 * alpha)))
+        rows.append(bytes(row))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack("!I", len(data)) + tag + data + struct.pack(
+            "!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+def _icon(size: int) -> bytes:
+    key = f"png{size}"
+    with _asset_lock:
+        if key not in _asset_cache:
+            _asset_cache[key] = _png(size)
+        return _asset_cache[key]
+
+
+def _manifest(session: str = "") -> bytes:
+    start = f"./?s={session}" if session else "./"
+    return json.dumps({
+        "name": f"ATC Ops — {config.ADSB_HOME_ICAO}",
+        "short_name": "ATC Ops",
+        "description": "Live ATC radio, military aircraft and restricted areas",
+        "id": "./",
+        "start_url": start,
+        "scope": "./",
+        "display": "standalone",
+        "background_color": "#0b0e13",
+        "theme_color": "#0b0e13",
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+            {"src": "icon.svg", "sizes": "any", "type": "image/svg+xml"},
+        ],
+    }).encode("utf-8")
 
 
 _marker_cache: dict = {}
@@ -466,9 +256,23 @@ def _marker_version() -> str:
     return _marker_cache["version"]
 
 
+_FORBIDDEN_PAGE = b"""<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATC Ops</title><body style="background:#0b0e13;color:#e6edf3;font:15px -apple-system,sans-serif;padding:24px">
+<h3>Signed out</h3><p>Open ATC Ops with the link the tracker posts in <b>#commands</b> when it
+starts (it ends in <code>?token=&hellip;</code>). This device then stays signed in.</p></body>"""
+
+# Paths anyone may fetch: static, and nothing in them is private.
+_PUBLIC = {"manifest.webmanifest", "sw.js", "app.js", "app.css", "icon.svg",
+           "icon-192.png", "icon-512.png", "apple-touch-icon.png", "favicon.ico"}
+
+
 class _Handler(BaseHTTPRequestHandler):
     poller = None
     notes_provider = None
+    ra_provider = None
+    timeline_provider = None
+    push = None                      # _PushBridge or None
     server_version = "atc-tracker"
     sys_version = ""
 
@@ -477,13 +281,18 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass  # the TUI owns the terminal; access logs would trash it
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, cache: str = "no-store",
+              extra: dict = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("Cache-Control", cache)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -491,73 +300,203 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, payload, code: int = 200) -> None:
         self._send(code, json.dumps(payload).encode("utf-8"), "application/json")
 
-    def _authorised(self, query) -> bool:
-        if not config.ADSB_WEB_TOKEN:
-            return True
-        return (query.get("token") or [""])[0] == config.ADSB_WEB_TOKEN
+    def _cookie_session(self) -> str:
+        raw = self.headers.get("Cookie") or ""
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+            return jar[_COOKIE].value if _COOKIE in jar else ""
+        except Exception:
+            return ""
 
-    # -- routes -----------------------------------------------------------
+    def _secure(self) -> bool:
+        return (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" or \
+            (config.WEB_PUBLIC_URL or "").startswith("https://")
+
+    def _set_cookie_header(self) -> str:
+        flags = f"Path=/; Max-Age={int(config.WEB_SESSION_DAYS * 86400)}; HttpOnly; SameSite=Lax"
+        if self._secure():
+            flags += "; Secure"
+        return f"{_COOKIE}={make_session()}; {flags}"
+
+    def _auth(self, query) -> tuple:
+        """(authorised, came_with_url_credential)."""
+        if not config.ADSB_WEB_TOKEN:
+            return True, False
+        token = (query.get("token") or [""])[0]
+        if token and hmac.compare_digest(token, config.ADSB_WEB_TOKEN):
+            return True, True
+        sess = (query.get("s") or [""])[0]
+        if sess and check_session(sess):
+            return True, True
+        return check_session(self._cookie_session()), False
+
+    def _route(self) -> tuple:
+        parsed = urlparse(self.path)
+        # Relative to wherever the app is mounted: "/", or "/atc/" behind a
+        # path-routing proxy. Only the last segment(s) name a route.
+        path = parsed.path
+        route = path.rstrip("/").rsplit("/api/", 1)
+        if len(route) == 2:
+            name = "api/" + route[1]
+        else:
+            name = "" if path.endswith("/") else path.rsplit("/", 1)[-1]
+        return name, parse_qs(parsed.query)
+
+    # -- GET ----------------------------------------------------------------
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        query = parse_qs(parsed.query)
-        if not self._authorised(query):
-            self._send(403, b"Forbidden\n", "text/plain; charset=utf-8")
-            return
+        name, query = self._route()
+        if name in _PUBLIC:
+            return self._public(name)
+        ok, via_url = self._auth(query)
+        if not ok:
+            if name.startswith("api/"):
+                return self._json({"error": "forbidden"}, 403)
+            return self._send(403, _FORBIDDEN_PAGE, "text/html; charset=utf-8")
 
-        path = parsed.path.rstrip("/") or "/"
-        if path == "/":
-            self._send(200, _render_page(), "text/html; charset=utf-8")
-        elif path == "/api/aircraft":
-            self._json(self._board())
-        elif path == "/api/markers":
-            body = _marker_shapes()
-            # Static for the process lifetime and ~100 KB, so let the browser
-            # keep it rather than re-sending it on every reload.
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "public, max-age=86400")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-        elif path == "/api/events":
-            self._json(self._events())
-        elif path == "/api/zones":
-            self._json(self._zones())
-        elif path == "/api/watch":
-            self._json(self._watch())
-        elif path == "/api/notes":
-            self._json(self._notes())
-        elif path == "/api/health":
-            self._json(self.poller.health() if self.poller else {"error": "not running"})
-        else:
-            self._send(404, b"Not found\n", "text/plain; charset=utf-8")
+        if name in ("", "index.html"):
+            if via_url and config.ADSB_WEB_TOKEN:
+                # Swap the URL credential for a cookie and drop it from the
+                # address bar (and so from history and screenshots).
+                self.send_response(303)
+                self.send_header("Location", "./")
+                self.send_header("Set-Cookie", self._set_cookie_header())
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            return self._send(200, _render_page(), "text/html; charset=utf-8")
 
-    # Anything that could change state is simply not implemented. Spelling
-    # that out beats relying on BaseHTTPRequestHandler's default 501.
+        handler = {
+            "api/aircraft": lambda: self._json(self._board()),
+            "api/markers": self._markers,
+            "api/events": lambda: self._json(self._events()),
+            "api/zones": lambda: self._json(self._zones()),
+            "api/watch": lambda: self._json(self._watch()),
+            "api/notes": lambda: self._json(self._notes(query)),
+            "api/ra": lambda: self._json(self._ra()),
+            "api/activity": lambda: self._json(self._activity(query)),
+            "api/timeline": lambda: self._json(self._timeline(query)),
+            "api/push/config": lambda: self._json(self._push_config()),
+            "api/health": lambda: self._json(
+                self.poller.health() if self.poller else {"error": "not running"}),
+        }.get(name)
+        if handler is None:
+            return self._send(404, b"Not found\n", "text/plain; charset=utf-8")
+        handler()
+
+    def _public(self, name: str) -> None:
+        if name == "manifest.webmanifest":
+            # The session goes into start_url only for a browser that is
+            # already signed in — see the module docstring.
+            ok, _ = self._auth({})
+            session = make_session() if (ok and config.ADSB_WEB_TOKEN) else ""
+            return self._send(200, _manifest(session), "application/manifest+json")
+        if name in _ASSETS:
+            fname, ctype = _ASSETS[name]
+            # The page asks for app.js/app.css with ?v=<hash>, so they may be
+            # cached hard; the service worker must always be revalidated.
+            cache = "no-cache" if name == "sw.js" else "public, max-age=86400"
+            return self._send(200, _read_asset(fname), ctype, cache=cache)
+        if name in ("icon.svg", "favicon.ico"):
+            return self._send(200, _ICON_SVG, "image/svg+xml", cache="public, max-age=86400")
+        size = {"icon-192.png": 192, "icon-512.png": 512, "apple-touch-icon.png": 180}[name]
+        return self._send(200, _icon(size), "image/png", cache="public, max-age=86400")
+
+    def _markers(self) -> None:
+        # Static for the process lifetime and ~100 KB, so let the browser
+        # keep it rather than re-sending it on every reload.
+        self._send(200, _marker_shapes(), "application/json", cache="public, max-age=86400")
+
+    # -- POST (push subscriptions only) -------------------------------------
+
+    def do_POST(self):
+        name, query = self._route()
+        ok, _ = self._auth(query)
+        if not ok:
+            return self._json({"error": "forbidden"}, 403)
+        if not self._same_origin():
+            return self._json({"error": "cross-origin request refused"}, 403)
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            return self._json({"error": "expected application/json"}, 415)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > _MAX_BODY:
+            return self._json({"error": "body too large"}, 413)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self._json({"error": "bad JSON"}, 400)
+
+        push = self.push
+        if name.startswith("api/push/") and (push is None or not push.enabled):
+            return self._json({"error": "push notifications are not available"}, 503)
+        try:
+            if name == "api/push/subscribe":
+                item = push.store.add(body.get("subscription") or {},
+                                      body.get("categories") or None,
+                                      label=str(body.get("label") or ""))
+                return self._json({"ok": True, "categories": item["categories"]})
+            if name == "api/push/unsubscribe":
+                return self._json({"ok": push.store.remove(str(body.get("endpoint") or ""))})
+            if name == "api/push/status":
+                item = push.store.get(str(body.get("endpoint") or ""))
+                return self._json({"subscribed": bool(item),
+                                   "categories": item["categories"] if item else []})
+            if name == "api/push/test":
+                endpoint = str(body.get("endpoint") or "")
+                if not push.store.get(endpoint):
+                    return self._json({"error": "this device is not subscribed"}, 404)
+                push.notifier.notify("test", "✅ ATC Ops notifications work",
+                                     "You'll be told about the categories you picked.",
+                                     tag="atc-test", only=endpoint)
+                return self._json({"ok": True})
+        except ValueError as exc:
+            return self._json({"error": str(exc)}, 400)
+        return self._json({"error": "not found"}, 404)
+
+    def _same_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            # Browsers always send Origin on a cross-site POST; its absence
+            # means a same-origin or non-browser client.
+            return True
+        netloc = urlparse(origin).netloc.lower()
+        allowed = {(self.headers.get("Host") or "").lower(),
+                   (self.headers.get("X-Forwarded-Host") or "").lower()}
+        if config.WEB_PUBLIC_URL:
+            allowed.add(urlparse(config.WEB_PUBLIC_URL).netloc.lower())
+        allowed.discard("")
+        return netloc in allowed
+
     def _reject(self):
         self.send_response(405)
-        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Allow", "GET, HEAD, POST")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _reject
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _reject
 
     # -- data -------------------------------------------------------------
 
     def _board(self) -> dict:
         if self.poller is None:
-            return {"all": [], "military": [], "zones": [], "zoned": [], "tracks": 0, "source": "-"}
+            return {"all": [], "military": [], "flagged": [], "zones": [], "zoned": [],
+                    "tracks": 0, "source": "-"}
         board = self.poller.snapshot_board()
         return {
             "at": board["at"],
             "all": board["all"],
             "military": board["military"],
+            "flagged": board.get("flagged", []),
             "zones": board["zones"],
             "zoned": board["zoned"],
             "tracks": board["tracks"],
@@ -604,14 +543,85 @@ class _Handler(BaseHTTPRequestHandler):
             return []
         return self.poller.store.recent_events(50)
 
-    def _notes(self) -> list:
-        """Recent ATC transcripts, so the map sits beside the voice picture."""
+    def _notes(self, query) -> list:
+        """Recent ATC transcripts, newest first."""
         if self.notes_provider is None:
             return []
         try:
-            return self.notes_provider(config.ADSB_WEB_NOTES)
+            limit = int((query.get("limit") or [config.ADSB_WEB_NOTES])[0])
+        except ValueError:
+            limit = config.ADSB_WEB_NOTES
+        try:
+            return self.notes_provider(max(1, min(limit, 400)))
         except Exception:
             return []
+
+    def _ra(self) -> dict:
+        if self.ra_provider is None:
+            return {"enabled": False}
+        try:
+            return self.ra_provider()
+        except Exception as exc:
+            return {"enabled": False, "error": str(exc)[:200]}
+
+    def _activity(self, query) -> list:
+        try:
+            after = int((query.get("after") or ["0"])[0])
+        except ValueError:
+            after = 0
+        if after <= 0:
+            return activity.FEED.recent(80)[::-1]      # oldest first, like since()
+        return activity.FEED.since(after)
+
+    def _timeline(self, query) -> dict:
+        hex_ = ((query.get("hex") or [""])[0]).strip().lower()
+        if not re.fullmatch(r"~?[0-9a-f]{6}", hex_):
+            return {"items": []}
+        items = []
+        if self.timeline_provider is not None:
+            try:
+                items = self.timeline_provider(hex_) or []
+            except Exception:
+                items = []
+        if not items and self.poller is not None and self.poller.store is not None:
+            icons = {"zone_enter": "🎯", "zone_exit": "↗️", "zone_predict": "⏱️",
+                     "inbound": "🛬", "departure": "🛫", "landed": "🛬", "emergency": "🚨",
+                     "appeared": "📡", "disappeared": "🔇", "position": "📍"}
+            names = self.poller.zone_names()
+            since = time.time() - 6 * 3600
+            for e in self.poller.store.recent_events(30, hex_):
+                if e["at"] < since:
+                    continue
+                zone = names.get(e.get("zone"), e.get("zone") or "")
+                text = e["kind"].replace("_", " ") + (f" {zone}" if zone else "")
+                items.append({"at": e["at"], "icon": icons.get(e["kind"], "•"),
+                              "text": f"{text} · {e['detail']}"[:160]})
+            for m in self.poller.store.recent_mentions(200):
+                if m.get("hex") == hex_ and m["at"] >= since:
+                    items.append({"at": m["at"], "icon": "📻",
+                                  "text": f"heard on {m['icao']}: “{m['text'][:90]}”"})
+            items.sort(key=lambda i: i["at"])
+        return {"items": items[-20:]}
+
+    def _push_config(self) -> dict:
+        import webpush
+        push = self.push
+        out = {"enabled": bool(push and push.enabled), "categories": webpush.CATEGORIES,
+               "defaults": list(webpush.DEFAULT_CATEGORIES), "publicKey": "", "reason": ""}
+        if push is None or not push.enabled:
+            out["reason"] = (push.reason if push is not None else "") or \
+                "Push notifications are switched off on the tracker."
+            return out
+        out["publicKey"] = push.vapid.public_key
+        return out
+
+
+class _PushBridge:
+    """What the handler needs from webpush, built once by serve()."""
+
+    def __init__(self, store=None, notifier=None, vapid=None, enabled=False, reason=""):
+        self.store, self.notifier, self.vapid = store, notifier, vapid
+        self.enabled, self.reason = enabled, reason
 
 
 def tailscale_ip() -> str:
@@ -695,14 +705,26 @@ def bind_addresses() -> tuple:
     return (bind,), note
 
 
-def serve(poller, stop_event=None, on_log=None, notes_provider=None) -> None:
-    """Run the dashboard until stop_event is set. Intended as a thread body."""
-    attrs = {"poller": poller}
-    if notes_provider is not None:
-        # staticmethod so the attribute stays a plain callable rather than
-        # binding `self` when accessed through the handler instance.
-        attrs["notes_provider"] = staticmethod(notes_provider)
-    handler = type("_BoundHandler", (_Handler,), attrs)
+def make_handler(poller, notes_provider=None, ra_provider=None, timeline_provider=None,
+                 push=None):
+    """A request handler class bound to this tracker's data sources."""
+    attrs = {"poller": poller, "push": push}
+    # staticmethod so each attribute stays a plain callable rather than
+    # binding `self` when accessed through the handler instance.
+    for name, fn in (("notes_provider", notes_provider), ("ra_provider", ra_provider),
+                     ("timeline_provider", timeline_provider)):
+        if fn is not None:
+            attrs[name] = staticmethod(fn)
+    return type("_BoundHandler", (_Handler,), attrs)
+
+
+def serve(poller, stop_event=None, on_log=None, notes_provider=None,
+          ra_provider=None, timeline_provider=None, push=None) -> None:
+    """Run the web app until stop_event is set. Intended as a thread body.
+
+    push is a _PushBridge (see make_push_bridge) or None.
+    """
+    handler = make_handler(poller, notes_provider, ra_provider, timeline_provider, push)
     addresses, note = bind_addresses()
 
     servers = []
@@ -713,37 +735,33 @@ def serve(poller, stop_event=None, on_log=None, notes_provider=None) -> None:
             servers.append((addr, httpd))
         except OSError as exc:
             if on_log:
-                on_log(
-                    f"ADS-B map could not listen on {addr}:{config.ADSB_WEB_PORT}: {exc}",
-                    True,
-                )
+                on_log(f"Web app could not listen on {addr}:{config.ADSB_WEB_PORT}: {exc}", True)
     if not servers:
         return
 
     if on_log:
+        if config.WEB_PUBLIC_URL:
+            token = f"?token={config.ADSB_WEB_TOKEN}" if config.ADSB_WEB_TOKEN else ""
+            on_log(f"ATC Ops web app  →  {config.WEB_PUBLIC_URL.rstrip('/')}/{token}   (HTTPS)")
         for addr, _ in servers:
             for url in access_urls(addr):
-                on_log(f"ADS-B map  →  {url}")
+                on_log(f"ATC Ops web app  →  {url}")
         if note:
-            on_log(f"ADS-B map  {note}")
+            on_log(f"ATC Ops web app  {note}")
         if any(a in ("0.0.0.0", "::") for a, _ in servers):
-            on_log(
-                "ADS-B map is bound to every interface. Set ADSB_WEB_BIND=tailscale "
-                "to restrict it to your Tailnet plus loopback.",
-                True,
-            )
-        if not config.ADSB_WEB_TOKEN and any(
-            not a.startswith("127.") for a, _ in servers
-        ):
-            on_log("ADS-B map has no ADSB_WEB_TOKEN set — anyone who can reach "
+            on_log("The web app is bound to every interface. Set ADSB_WEB_BIND=tailscale "
+                   "to restrict it to your Tailnet plus loopback.", True)
+        if not config.ADSB_WEB_TOKEN and any(not a.startswith("127.") for a, _ in servers):
+            on_log("The web app has no ADSB_WEB_TOKEN set — anyone who can reach "
                    "the port can view it.", True)
+        if not config.WEB_PUBLIC_URL:
+            on_log("Phone notifications need HTTPS: run `tailscale serve --bg --https=8443 "
+                   f"http://127.0.0.1:{config.ADSB_WEB_PORT}` and set WEB_PUBLIC_URL "
+                   "(see README → Web app).")
 
     if stop_event is not None:
         threading.Thread(
-            target=lambda: (
-                stop_event.wait(),
-                [s.shutdown() for _, s in servers],
-            ),
+            target=lambda: (stop_event.wait(), [s.shutdown() for _, s in servers]),
             daemon=True,
             name="adsb-web-stop",
         ).start()
@@ -762,3 +780,27 @@ def serve(poller, stop_event=None, on_log=None, notes_provider=None) -> None:
     finally:
         for _, httpd in servers:
             httpd.server_close()
+
+
+def make_push_bridge(on_log=None):
+    """Build the push pieces from config. Never raises; returns a _PushBridge."""
+    try:
+        import webpush
+    except Exception as exc:                       # pragma: no cover
+        return _PushBridge(reason=f"webpush unavailable: {exc}")
+    if not config.WEBPUSH_ENABLED:
+        return _PushBridge(reason="Push notifications are switched off (WEBPUSH_ENABLED=0).")
+    if not webpush.AVAILABLE:
+        return _PushBridge(reason="The tracker is missing the `cryptography` package "
+                                  "(pip install -r requirements.txt).")
+    try:
+        vapid = webpush.Vapid(config.WEBPUSH_VAPID_FILE)
+        store = webpush.PushStore(config.WEBPUSH_SUBS_FILE)
+        notifier = webpush.PushNotifier(store, vapid, config.WEBPUSH_SUBJECT,
+                                        on_log=on_log, per_minute=config.WEBPUSH_MAX_PER_MIN)
+        notifier.start()
+    except Exception as exc:
+        if on_log:
+            on_log(f"Web push disabled: {exc}", True)
+        return _PushBridge(reason=f"Push set-up failed: {exc}")
+    return _PushBridge(store=store, notifier=notifier, vapid=vapid, enabled=True)

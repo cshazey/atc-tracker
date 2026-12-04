@@ -434,9 +434,13 @@ class StatusCache:
     """
 
     def __init__(self, areas: list[str], fetch: Optional[Callable[[list[str]], dict]] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 on_result: Optional[Callable[[dict], None]] = None):
         self.areas = [a.upper() for a in areas]
         self._fetch = fetch or (lambda a: fetch_status(a))
+        # Called with every fresh result (not cache hits), outside nothing
+        # that matters: a failing listener must not fail the fetch.
+        self.on_result = on_result
         self._clock = clock
         self._lock = threading.Lock()
         self.result: dict[str, RaStatus] = {}
@@ -461,7 +465,12 @@ class StatusCache:
             self.fetched_at = datetime.now(timezone.utc)
             self._fetched_mono = self._clock()
             self.last_error = ""
-            return result
+        if self.on_result is not None:
+            try:
+                self.on_result(result)
+            except Exception:
+                pass
+        return result
 
     def area(self, area: str, max_age: float = 60.0) -> RaStatus:
         result = self.get(max_age)
@@ -699,3 +708,235 @@ class RestrictedAreaWatch:
                 delay = self.error_retry
             if stop_event.wait(delay):
                 return
+
+
+# ---------------------------------------------------------------------------
+# NOTAM schedule: knowing an activation is coming, not just that it started
+#
+# The watch above reports a transition when it happens. That is too late to be
+# useful on its own: a NOTAM activating R638A/B/C for 11:30-13:45 is usually
+# published the day before, and until 11:30 the board said "All deactivated".
+# NotamSchedule watches the *periods* NAIPS returns and says, in order:
+#
+#   scheduled  a new NOTAM'd period has appeared (published / first seen)
+#   changed    a known period's times or limits moved
+#   cancelled  a known period vanished before it started
+#   today      morning-of recap for a period first announced on an earlier day
+#   reminder   it starts within `reminder_min`
+#
+# Activation and deactivation stay with RestrictedAreaWatch. This is driven by
+# whatever fetch already happens (StatusCache.on_result) plus a cheap minute
+# tick for the time-based ones, so it costs no extra NAIPS traffic.
+# ---------------------------------------------------------------------------
+
+EV_SCHEDULED = "scheduled"
+EV_CHANGED = "changed"
+EV_CANCELLED = "cancelled"
+EV_TODAY = "today"
+EV_REMINDER = "reminder"
+
+
+@dataclass
+class ScheduleEvent:
+    kind: str
+    area: str
+    period: RaPeriod
+    previous: Optional[RaPeriod] = None
+
+
+def _period_key(area: str, p: RaPeriod) -> str:
+    # The NOTAM number identifies a period across a time change; a period
+    # without one is identified by its start.
+    return f"{area}|{p.notam or p.start.strftime('%Y-%m-%dT%H:%M')}"
+
+
+def _minute(dt: datetime) -> datetime:
+    return dt.replace(second=0, microsecond=0)
+
+
+def _p_to_json(p: RaPeriod) -> dict:
+    return {"start": p.start.isoformat(), "end": p.end.isoformat(), "notam": p.notam,
+            "lower": p.lower, "upper": p.upper, "comment": p.comment}
+
+
+def _p_from_json(d: dict) -> Optional[RaPeriod]:
+    try:
+        return RaPeriod(start=datetime.fromisoformat(d["start"]),
+                        end=datetime.fromisoformat(d["end"]),
+                        notam=d.get("notam", ""), lower=d.get("lower", ""),
+                        upper=d.get("upper", ""), comment=d.get("comment", ""))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+class NotamSchedule:
+    """Tracks NOTAM'd periods across fetches and reports what changed.
+
+    Persisted, so a restart neither re-announces nor forgets what it has
+    already said. On the very first run (no state file) every upcoming period
+    is announced — that is the moment you most want to be told.
+    """
+
+    def __init__(self, tz: str = "Australia/Brisbane", reminder_min: float = 30.0,
+                 brief_time: dtime = dtime(7, 0), state_path: str = ""):
+        self._tz = ZoneInfo(tz)
+        self.reminder_sec = max(0.0, reminder_min * 60.0)
+        self.brief_time = brief_time
+        self._state_path = state_path
+        self._lock = threading.Lock()
+        # key -> {"area", "period": RaPeriod, "announced_day", "reminded", "today_sent"}
+        self.known: dict = {}
+        self._load()
+
+    # -- persistence -------------------------------------------------------
+
+    def _load(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            with open(self._state_path) as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return
+        for key, item in (raw.get("periods") or {}).items():
+            p = _p_from_json(item.get("period") or {})
+            if p is None:
+                continue
+            self.known[key] = {
+                "area": item.get("area", key.split("|", 1)[0]), "period": p,
+                "announced_day": item.get("announced_day", ""),
+                "reminded": bool(item.get("reminded")),
+                "today_sent": item.get("today_sent", ""),
+            }
+
+    def _save(self) -> None:
+        if not self._state_path:
+            return
+        data = {"periods": {
+            k: {"area": v["area"], "period": _p_to_json(v["period"]),
+                "announced_day": v["announced_day"], "reminded": v["reminded"],
+                "today_sent": v["today_sent"]}
+            for k, v in self.known.items()
+        }}
+        try:
+            tmp = f"{self._state_path}.tmp"
+            with open(tmp, "w") as fh:
+                json.dump(data, fh, indent=2)
+            os.replace(tmp, self._state_path)
+        except OSError:
+            pass
+
+    def _day(self, dt: datetime) -> str:
+        return dt.astimezone(self._tz).strftime("%Y-%m-%d")
+
+    # -- fetch-driven ------------------------------------------------------
+
+    def update(self, statuses: dict, now: Optional[datetime] = None) -> list:
+        """Fold one fetch's result in; return ScheduleEvents (not yet ticked)."""
+        now = now or datetime.now(timezone.utc)
+        events: list = []
+        today = self._day(now)
+        with self._lock:
+            seen: set = set()
+            for area, status in statuses.items():
+                if status is None:
+                    continue
+                for p in status.periods:
+                    if p.end <= now:
+                        continue
+                    key = _period_key(area, p)
+                    seen.add(key)
+                    old = self.known.get(key)
+                    if old is None:
+                        # First seen inside the reminder lead: the "scheduled"
+                        # message already says how soon, so no second ping.
+                        soon = p.start - now <= timedelta(seconds=self.reminder_sec)
+                        self.known[key] = {"area": area, "period": p, "announced_day": today,
+                                           "reminded": soon, "today_sent": ""}
+                        # A period already running is the watch's activation
+                        # alert, not news about a schedule.
+                        if p.start > now:
+                            events.append(ScheduleEvent(EV_SCHEDULED, area, p))
+                        continue
+                    prev = old["period"]
+                    moved = (_minute(prev.start) != _minute(p.start)
+                             or _minute(prev.end) != _minute(p.end))
+                    limits = (prev.lower, prev.upper) != (p.lower, p.upper)
+                    old["period"] = p
+                    if moved or limits:
+                        if moved and p.start > now:
+                            # New start time: the reminder is owed again.
+                            old["reminded"] = p.start - now <= timedelta(seconds=self.reminder_sec)
+                        events.append(ScheduleEvent(EV_CHANGED, area, p, prev))
+            for key, item in list(self.known.items()):
+                p = item["period"]
+                if p.end <= now - timedelta(days=1):
+                    del self.known[key]
+                    continue
+                if key in seen or item["area"] not in statuses:
+                    continue
+                # Gone from NAIPS. Before it started that is a cancellation;
+                # once running, the watch reports the (early) deactivation.
+                del self.known[key]
+                if p.start > now:
+                    events.append(ScheduleEvent(EV_CANCELLED, item["area"], p))
+            self._save()
+        return events
+
+    # -- clock-driven ------------------------------------------------------
+
+    def tick(self, now: Optional[datetime] = None) -> list:
+        """Reminders and the morning-of recap. Call every minute or so."""
+        now = now or datetime.now(timezone.utc)
+        events: list = []
+        today = self._day(now)
+        local = now.astimezone(self._tz)
+        brief_due = local.time() >= self.brief_time
+        dirty = False
+        with self._lock:
+            for item in self.known.values():
+                p = item["period"]
+                if p.end <= now:
+                    continue
+                if p.start > now:
+                    lead = (p.start - now).total_seconds()
+                    if not item["reminded"] and self.reminder_sec and lead <= self.reminder_sec:
+                        item["reminded"] = True
+                        dirty = True
+                        events.append(ScheduleEvent(EV_REMINDER, item["area"], p))
+                        # A reminder this close makes the recap redundant.
+                        item["today_sent"] = today
+                        continue
+                if (brief_due and self._day(p.start) == today
+                        and item["announced_day"] != today and item["today_sent"] != today
+                        and p.start > now):
+                    item["today_sent"] = today
+                    dirty = True
+                    events.append(ScheduleEvent(EV_TODAY, item["area"], p))
+            if dirty:
+                self._save()
+        return events
+
+    # -- queries -----------------------------------------------------------
+
+    def upcoming(self, now: Optional[datetime] = None) -> list:
+        """[(area, RaPeriod)] not yet ended, soonest first."""
+        now = now or datetime.now(timezone.utc)
+        with self._lock:
+            rows = [(v["area"], v["period"]) for v in self.known.values() if v["period"].end > now]
+        return sorted(rows, key=lambda x: (x[1].start, x[0]))
+
+
+def group_schedule_events(events: list) -> list:
+    """Merge events that differ only by area (R638A/B/C share one NOTAM'd
+    window) into [(kind, [areas], period, previous)], in input order."""
+    out: list = []
+    index: dict = {}
+    for ev in events:
+        key = (ev.kind, _minute(ev.period.start), _minute(ev.period.end))
+        if key in index:
+            out[index[key]][1].append(ev.area)
+        else:
+            index[key] = len(out)
+            out.append((ev.kind, [ev.area], ev.period, ev.previous))
+    return out

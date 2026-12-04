@@ -55,6 +55,9 @@ import military_callsigns
 import radio_intel
 import restricted_area
 import transcription
+import transcript_fixes
+import activity
+import geo_context
 from transcript_log import TranscriptLog
 from config import (
     ATC_CORRECTIONS,
@@ -126,7 +129,47 @@ class _TranscriptFeed:
         return items[: max(0, limit)]
 
 
-_transcript_feed = _TranscriptFeed(config.ADSB_WEB_NOTES)
+# Deeper than the map sidebar needs: the web app's Radio tab scrolls back.
+_transcript_feed = _TranscriptFeed(max(config.ADSB_WEB_NOTES, 400))
+
+
+def _backfill_transcript_feed(log_dir: Path, per_station: int = 120) -> int:
+    """Seed the feed from the tail of each station's CSV, so the web app's
+    Radio tab isn't empty for the first minutes after a restart."""
+    import csv
+    rows = []
+    for path in sorted((log_dir / "transcripts").glob("*.csv")):
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 96 * 1024))
+                tail = fh.read().decode("utf-8", errors="replace")
+            with open(path, newline="", encoding="utf-8") as fh:
+                header = next(csv.reader(fh), None)
+            if not header:
+                continue
+            body = tail.split("\n", 1)[1] if size > 96 * 1024 else tail.split("\n", 1)[-1]
+            reader = csv.DictReader(StringIO(body), fieldnames=header)
+            for row in list(reader)[-per_station:]:
+                try:
+                    at = datetime.fromisoformat(row["received_at_utc"]).timestamp()
+                except (KeyError, ValueError, TypeError):
+                    continue
+                text = row.get("text") or ""
+                rows.append({
+                    "at": at,
+                    "ts": datetime.fromtimestamp(at, _AEST).strftime("%H:%M:%S"),
+                    "icao": row.get("station_id", ""), "station": row.get("station_name", ""),
+                    "text": text, "tier": _keyword_tier(text), "military": [],
+                    "callsigns": [], "backfill": True,
+                })
+        except OSError:
+            continue
+    rows.sort(key=lambda r: r["at"])
+    for r in rows[-_transcript_feed._items.maxlen:]:
+        _transcript_feed.add(r)
+    return len(rows)
 
 
 def recent_transcripts(limit: int = 40) -> list:
@@ -942,6 +985,10 @@ class Transcriber:
             )
             if not self._state.paused:
                 _send_military_radio(text, icao, station_name, ts_iso, rec_name, military, mentions)
+                try:
+                    _publish_radio_activity(text, icao, station_name, tier, military)
+                except Exception:
+                    pass
             if mentions:
                 self._tui_log(Text(
                     f"{'':>{len(ts) + 2}} \U0001f4fb " + " · ".join(
@@ -1177,6 +1224,13 @@ _ATC_CORRECTIONS = [(re.compile(p, re.IGNORECASE), r) for p, r in ATC_CORRECTION
 def _apply_atc_corrections(text: str) -> str:
     for pattern, replacement in _ATC_CORRECTIONS:
         text = pattern.sub(replacement, text)
+    if config.TRANSCRIPT_FIXES_ENABLED:
+        # Context-aware phonetic-alphabet and place-name repairs for the
+        # Australian accent ("Yankee Kelo Whiskey", "Corpus Point").
+        try:
+            text = transcript_fixes.apply(text)
+        except Exception:
+            pass
     return text
 
 
@@ -1331,12 +1385,13 @@ class DiscordOutbox:
         message_id: Optional[str] = None,
         allowed_mentions: Optional[dict] = None,
         file: Optional[tuple] = None,
+        delete: bool = False,
     ) -> None:
         if not config.DISCORD_ENABLED or not channel_id:
             return
         item = (
             channel_id, content, dict(embed) if embed else None, message_id,
-            allowed_mentions, file,
+            allowed_mentions, file, delete,
         )
         try:
             self._queue.put_nowait(item)
@@ -1366,9 +1421,11 @@ class DiscordOutbox:
             if item is None:
                 self._queue.task_done()
                 break
-            channel_id, content, embed, message_id, allowed_mentions, file = item
+            channel_id, content, embed, message_id, allowed_mentions, file, delete = item
             try:
-                if message_id:
+                if delete and message_id:
+                    _delete_discord(channel_id, message_id)
+                elif message_id:
                     _edit_discord(channel_id, message_id, content=content, embed=embed)
                 else:
                     _post_discord(
@@ -1503,6 +1560,46 @@ def _edit_discord(
     return data is not None
 
 
+def _delete_discord(channel_id: str, message_id: str) -> bool:
+    """Delete one of our own messages (a bot never needs Manage Messages for that)."""
+    if not config.DISCORD_ENABLED or not channel_id or not message_id:
+        return False
+    headers = {"Authorization": f"Bot {config.DISCORD_BOT_TOKEN}"}
+    url = f"{_DISCORD_API}/channels/{channel_id}/messages/{message_id}"
+    try:
+        resp = _http.request("DELETE", url, headers=headers, timeout=10)
+        if resp.status_code == 429:
+            try:
+                time.sleep(min(float(resp.json().get("retry_after", 1.0)), 5.0) + 0.05)
+            except Exception:
+                time.sleep(1.0)
+            resp = _http.request("DELETE", url, headers=headers, timeout=10)
+        # 404: already gone, which is what we wanted.
+        return resp.status_code in (200, 204, 404)
+    except Exception as exc:
+        if _display_ref is not None:
+            _display_ref.log(Text(f"⚠ Discord delete failed: {exc}", style="dim yellow"))
+        return False
+
+
+def _channel_last_message_id(channel_id: str) -> str:
+    """Id of the newest message in a channel, from the channel object.
+
+    One cheap GET; how a live card knows whether it has been buried under
+    newer messages and should be re-posted at the bottom.
+    """
+    if not config.DISCORD_ENABLED or not channel_id:
+        return ""
+    headers = {"Authorization": f"Bot {config.DISCORD_BOT_TOKEN}"}
+    try:
+        resp = _http.get(f"{_DISCORD_API}/channels/{channel_id}", headers=headers, timeout=10)
+        if resp.status_code != 200:
+            return ""
+        return str(resp.json().get("last_message_id") or "")
+    except Exception:
+        return ""
+
+
 def _enqueue_discord(
     channel_id: str,
     content: Optional[str] = None,
@@ -1511,13 +1608,16 @@ def _enqueue_discord(
     message_id: Optional[str] = None,
     allowed_mentions: Optional[dict] = None,
     file: Optional[tuple] = None,
+    delete: bool = False,
 ) -> None:
     if _discord_outbox is not None:
         _discord_outbox.submit(
             channel_id, content=content, embed=embed, priority=priority,
             message_id=message_id, allowed_mentions=allowed_mentions,
-            file=file,
+            file=file, delete=delete,
         )
+    elif delete and message_id:
+        _delete_discord(channel_id, message_id)
     elif message_id:
         _edit_discord(channel_id, message_id, content=content, embed=embed)
     else:
@@ -1878,12 +1978,79 @@ def _adsb_channels_for(ev) -> list:
     return channels
 
 
+# Timeline wording for events folded into an aircraft's live card, and
+# which of them are news (worth re-posting the card at the bottom).
+_CARD_EVENT_TEXT = {
+    adsb_tracker.EV_ZONE_ENTER: ("\U0001f3af", "entered {zone}", True),
+    adsb_tracker.EV_ZONE_EXIT: ("↗️", "left {zone}", False),
+    adsb_tracker.EV_ZONE_PREDICT: ("⏱️", "heading for {zone}", False),
+    adsb_tracker.EV_INBOUND: ("\U0001f6ec", "inbound to {home}", True),
+    adsb_tracker.EV_DEPARTURE: ("\U0001f6eb", "departed {home}", True),
+    adsb_tracker.EV_LANDED: ("\U0001f6ec", "landed {home}", True),
+    adsb_tracker.EV_EMERGENCY: ("\U0001f6a8", "{headline}", True),
+    adsb_tracker.EV_DISAPPEARED: ("\U0001f507", "signal lost", False),
+}
+
+
+def _card_note_for_event(ev) -> bool:
+    """Fold an event into its aircraft's live card. True if a card holds it."""
+    if _adsb_live_cards is None or ev.kind not in _CARD_EVENT_TEXT:
+        return False
+    icon, template, news = _CARD_EVENT_TEXT[ev.kind]
+    text = template.format(zone=ev.zone_name or ev.zone_id or "zone",
+                           home=config.ADSB_HOME_ICAO, headline=ev.headline)
+    where = _ctx(ev.track.as_dict()).get("where") if ev.track.lat is not None else ""
+    if ev.kind == adsb_tracker.EV_ZONE_PREDICT and ev.eta_sec:
+        text += f" (~{max(1, round(ev.eta_sec / 60))} min)"
+    elif where:
+        text += f" · {where}"
+    return _adsb_live_cards.note(ev.hex, icon, text, at=ev.at, news=news)
+
+
+def _publish_adsb_activity(ev) -> None:
+    """The notable subset of ADS-B events, for the web app and phone push."""
+    t = ev.track
+    try:
+        where = _ctx(t.as_dict()).get("where") or t.position_text()
+    except Exception:
+        where = t.position_text()
+    name = t.label()
+    typ = t.descr or t.typ or "aircraft"
+    mil = t.classification.military or ev.military
+    cat = "military" if mil else "airspace"
+    if ev.tier >= TIER_EMERGENCY:
+        activity.publish("emergency", f"\U0001f6a8 {ev.headline}", ev.detail or where,
+                         level=activity.LEVEL_URGENT, hex_=t.hex, url=_web_link(t.hex),
+                         key=f"{t.hex}:emg", dedupe_sec=300)
+    elif ev.kind == adsb_tracker.EV_APPEARED and t.classification.interesting:
+        activity.publish(cat, f"\U0001f4e1 {name} ({typ}) in range", where,
+                         level=activity.LEVEL_NOTABLE, hex_=t.hex, url=_web_link(t.hex),
+                         key=f"{t.hex}:appeared", dedupe_sec=1800)
+    elif ev.kind == adsb_tracker.EV_ZONE_ENTER and ev.tier >= TIER_INTEREST:
+        activity.publish(cat, f"\U0001f3af {name} entered {ev.zone_name}", f"{typ} · {where}",
+                         level=activity.LEVEL_NOTABLE, hex_=t.hex, url=_web_link(t.hex),
+                         key=f"{t.hex}:zone", dedupe_sec=config.AIRSPACE_FOLD_COOLDOWN_SEC)
+    elif ev.kind in (adsb_tracker.EV_INBOUND, adsb_tracker.EV_DEPARTURE) and mil:
+        verb = "inbound to" if ev.kind == adsb_tracker.EV_INBOUND else "departed"
+        activity.publish("military", f"✈️ {name} {verb} {config.ADSB_HOME_ICAO}",
+                         f"{typ} · {ev.detail}", level=activity.LEVEL_NOTABLE, hex_=t.hex,
+                         url=_web_link(t.hex), key=f"{t.hex}:{ev.kind}", dedupe_sec=900)
+    elif ev.kind == adsb_tracker.EV_DISAPPEARED and t.classification.interesting:
+        activity.publish(cat, f"\U0001f507 {name} out of range", ev.detail,
+                         level=activity.LEVEL_INFO, hex_=t.hex)
+
+
 def _send_adsb_event(ev, state: SharedState) -> None:
     """Route one TrackEvent to Discord (and Telegram for the loud ones)."""
     if state.paused:
         return
     embed = _adsb_event_embed(ev)
     emergency = ev.tier >= TIER_EMERGENCY
+
+    try:
+        _publish_adsb_activity(ev)
+    except Exception:
+        pass
 
     # The live-card view already carries these — a fresh post per poll is
     # exactly the position spam we are getting rid of, so route them to the
@@ -1895,8 +2062,26 @@ def _send_adsb_event(ev, state: SharedState) -> None:
         adsb_tracker.EV_POSITION,
         adsb_tracker.EV_DISAPPEARED,
     )
+    # Everything that happens to an aircraft with a live card is written onto
+    # that card's timeline. With ADSB_CARD_ABSORB_EVENTS (the default) the
+    # card is then the only #mil-tracker message about it: one sortie, one
+    # message, re-posted at the bottom when there is news.
+    on_card = cards_on and _card_note_for_event(ev)
+    fold = on_card and config.ADSB_CARD_ABSORB_EVENTS and not emergency
+    # Records the time even when this entry is posted anyway (no card yet), so
+    # the sortie's *next* zone entry folds rather than alerting again.
+    zone_alert_due = (
+        ev.kind == adsb_tracker.EV_ZONE_ENTER
+        and (_adsb_live_cards is None or _adsb_live_cards.airspace_alert_due(ev.hex, ev.at))
+    )
+
     if not (cards_on and card_covered):
         for channel_id in _adsb_channels_for(ev):
+            if fold:
+                if channel_id == config.DISCORD_CHANNEL_MILITARY:
+                    continue          # the card carries it
+                if ev.kind in adsb_tracker.ZONE_EVENTS and not zone_alert_due:
+                    continue          # first entry alerts; the rest is timeline
             _enqueue_discord(channel_id, embed=dict(embed), priority=emergency)
 
     if emergency and config.DISCORD_ALERTS_CHANNEL_ID:
@@ -1912,7 +2097,7 @@ def _send_adsb_event(ev, state: SharedState) -> None:
     # over water flaps, so it is deliberately not one of them.
     if config.TELEGRAM_ENABLED and (
         emergency
-        or (ev.kind == adsb_tracker.EV_ZONE_ENTER and ev.tier >= TIER_INTEREST)
+        or (ev.kind == adsb_tracker.EV_ZONE_ENTER and ev.tier >= TIER_INTEREST and not fold)
         or (ev.military and ev.kind == adsb_tracker.EV_APPEARED)
     ):
         detail = f"\n{html.escape(ev.detail)}" if ev.detail else ""
@@ -1998,27 +2183,133 @@ def _member_label(row: dict) -> str:
 
 
 class _AdsbLiveCards:
-    """One editable Discord message per active contact or formation.
+    """One living Discord message per aircraft (or formation) of interest.
 
-    Turns the per-poll position feed into a living picture. A card opens when a
-    contact — or a formation of them — is first tracked, is edited in place as
-    it moves, and is finalised to its last-known state when it drops out of
-    range. Two KC-30As therefore cost two messages that update quietly in
-    place, not sixteen that scroll the channel.
+    The card is the whole story of one sortie in one place:
 
-    Driven entirely from the board snapshot on the poll thread, so there is a
-    single writer and no lock is needed. A new card is opened with a blocking
-    POST — rare, only on a genuinely new sighting — to capture the message id;
-    every later edit goes through the async outbox.
+      * where it is in plain English ("2 nm off Surfers Paradise"), how high,
+        how fast, which way, and whether it is inbound or outbound;
+      * where it will be in three minutes on its present track;
+      * a timeline of what it has done — zone entries and exits, inbound and
+        departure calls, a change from inbound to outbound, being heard on
+        the radio — instead of a separate message per event;
+      * links to the live web map and globe.adsbexchange.com.
+
+    It is edited in place as the aircraft moves (edits never notify), and
+    when something genuinely new happens — a timeline entry marked as news —
+    and the card has been buried under newer messages, it is re-posted at
+    the bottom of the channel and the old copy deleted. So the channel always
+    reads: finished sorties above (greyed, "no longer in range"), live ones at
+    the bottom, and a new message (i.e. a phone notification) only when
+    there is news.
+
+    sync() runs on the poll thread from the board snapshot; note() can be
+    called from the transcriber thread too, hence the lock.
     """
+
+    TIMELINE_SHOWN = 6
 
     def __init__(self):
         self._cards: dict = {}
+        self._lock = threading.RLock()
+        # Events for aircraft that have no card yet (the card is opened on the
+        # next board refresh); folded in when it is.
+        self._pending: dict = {}
+        # Per-aircraft cooldown for the separate #airspace-watch zone alert.
+        self._airspace_alerted: dict = {}
+        # Thread-safe hand-off from note() to sync(), and the set of aircraft
+        # that currently have a card (replaced wholesale, so reads need no lock).
+        self._inbox: collections.deque = collections.deque(maxlen=500)
+        self._hex_index: frozenset = frozenset()
+
+    # -- timeline ---------------------------------------------------------
+
+    def _card_for(self, hex_: str):
+        for card in self._cards.values():
+            if not card["retired"] and hex_ in card["hexes"]:
+                return card
+        return None
+
+    def has_card(self, hex_: str) -> bool:
+        return hex_ in self._hex_index
+
+    def timeline_for(self, hex_: str) -> list:
+        """The card timeline for the web app, oldest first.
+
+        Read without the lock — sync() holds it across Discord HTTP calls and
+        a web request must not wait on that — so a concurrent change just
+        means a retry; a slightly stale copy is fine for display.
+        """
+        for _ in range(3):
+            try:
+                cards = [c for c in list(self._cards.values()) if hex_ in c["hexes"]]
+                live = [c for c in cards if not c["retired"]]
+                card = (live or cards[-1:] or [None])[0]
+                entries = list(card["timeline"]) if card else []
+                entries += list(self._pending.get(hex_, ()))
+                # Notes queued since the last board refresh, not yet folded in.
+                entries += [e for h, e, _ in list(self._inbox) if h == hex_]
+                break
+            except RuntimeError:
+                continue
+        else:
+            return []
+        entries.sort(key=lambda e: e[0])
+        return [{"at": at, "icon": icon, "text": text} for at, icon, text in entries]
+
+    def note(self, hex_: str, icon: str, text: str, at: Optional[float] = None,
+             news: bool = False) -> bool:
+        """Queue a timeline line for the aircraft's card. True if a card holds it.
+
+        Never blocks: sync() holds the lock across Discord HTTP calls, and this
+        is called from the transcriber thread too. The line lands on the card
+        at the next board refresh (≤ ADSB_BOARD_REFRESH_SEC).
+        """
+        self._inbox.append((hex_, (at or time.time(), icon, text), news))
+        return hex_ in self._hex_index
+
+    def _apply_note(self, hex_: str, entry: tuple, news: bool) -> None:
+        card = self._card_for(hex_)
+        if card is None:
+            q = self._pending.setdefault(hex_, collections.deque(maxlen=8))
+            if not q or q[-1][1:] != entry[1:]:
+                q.append(entry)
+            if len(self._pending) > 200:
+                for k in list(self._pending)[:50]:
+                    self._pending.pop(k, None)
+            return
+        if not card["timeline"] or card["timeline"][-1][1:] != entry[1:]:
+            card["timeline"].append(entry)
+            card["timeline"] = collections.deque(
+                sorted(card["timeline"], key=lambda e: e[0]), maxlen=12)
+        if news:
+            card["news"] = True
+
+    def airspace_alert_due(self, hex_: str, now: float) -> bool:
+        """First zone entry of a sortie goes to #airspace-watch; the rest fold."""
+        with self._lock:
+            last = self._airspace_alerted.get(hex_)
+            if last is not None and now - last < config.AIRSPACE_FOLD_COOLDOWN_SEC:
+                return False
+            self._airspace_alerted[hex_] = now
+            return True
+
+    # -- the board-driven loop ---------------------------------------------
 
     def sync(self, board: dict, channel_id: str) -> None:
         if not (config.DISCORD_ENABLED and config.ADSB_LIVE_CARDS_ENABLED and channel_id):
             return
+        with self._lock:
+            self._sync(board, channel_id)
+
+    def _sync(self, board: dict, channel_id: str) -> None:
         now = time.time()
+        while self._inbox:
+            try:
+                hex_, entry, news = self._inbox.popleft()
+            except IndexError:
+                break
+            self._apply_note(hex_, entry, news)
         rows = board.get("military") or []
         radius = config.ADSB_FORMATION_RADIUS_NM if config.ADSB_FORMATION_ENABLED else 0.0
         groups = adsb_tracker.group_formations(
@@ -2030,36 +2321,117 @@ class _AdsbLiveCards:
         busy = _discord_outbox is not None and _discord_outbox.depth > 40
 
         matched = set()
-        # New cards open with a blocking POST (to capture the message id), so
-        # cap how many we open in one pass — a mass launch then spreads its new
-        # cards over a few board cycles instead of stalling the poll thread.
-        new_budget = 4
+        # New cards and bumps are blocking POSTs (to capture the message id),
+        # so cap them per pass — a mass launch then spreads over a few board
+        # cycles instead of stalling the poll thread.
+        budget = {"posts": 4}
+        last_id = {"value": None}
+
+        def channel_last() -> str:
+            if last_id["value"] is None:
+                last_id["value"] = _channel_last_message_id(channel_id)
+            return last_id["value"]
+
         for g in groups:
             key = self._match(g, matched)
             matched.add(key)
             card = self._cards.get(key)
-            body, embed = self._embed(g, now, lost=False)
             if card is None:
                 active = sum(1 for c in self._cards.values() if not c["retired"])
-                if active >= config.ADSB_LIVE_CARDS_MAX or new_budget <= 0:
+                if active >= config.ADSB_LIVE_CARDS_MAX or budget["posts"] <= 0:
                     continue
+                card = self._new_card(g, channel_id, now)
+                body, embed = self._embed(card, g, now, lost=False)
                 message_id = _post_discord(channel_id, embed=embed)
                 if not message_id:
                     continue
-                new_budget -= 1
-                self._cards[key] = {
-                    "message_id": message_id, "channel": channel_id, "body": body,
-                    "hexes": set(g["hexes"]), "group": g, "created": now,
-                    "updated": now, "seen": now, "lost": False, "lost_at": 0.0,
-                    "retired": False,
-                }
-            else:
-                relit = card["lost"]
-                card.update(hexes=set(g["hexes"]), group=g, seen=now, lost=False)
-                if (body != card["body"] or relit) and not busy:
-                    card.update(body=body, updated=now)
-                    _enqueue_discord(channel_id, embed=embed, message_id=card["message_id"])
+                budget["posts"] -= 1
+                card.update(message_id=message_id, body=body, bumped_at=now)
+                self._cards[key] = card
+                last_id["value"] = message_id
+                continue
+
+            relit = card["lost"]
+            card.update(hexes=set(g["hexes"]), group=g, seen=now, lost=False)
+            if relit:
+                card["timeline"].append((now, "\U0001f4e1", "back in range"))
+                card["news"] = True
+            self._absorb_pending(card)
+            self._track_status(card, g, now)
+            body, embed = self._embed(card, g, now, lost=False)
+
+            if (card["news"] and not busy and budget["posts"] > 0
+                    and now - card["bumped_at"] >= config.ADSB_CARD_BUMP_MIN_SEC):
+                card["news"] = False
+                last = channel_last()
+                if config.ADSB_CARD_BUMP and last and last != card["message_id"]:
+                    new_id = _post_discord(channel_id, embed=embed)
+                    if new_id:
+                        budget["posts"] -= 1
+                        _enqueue_discord(channel_id, message_id=card["message_id"], delete=True)
+                        card.update(message_id=new_id, body=body, bumped_at=now, updated=now)
+                        last_id["value"] = new_id
+                        continue
+            if body != card["body"] and not busy:
+                card.update(body=body, updated=now)
+                _enqueue_discord(channel_id, embed=embed, message_id=card["message_id"])
         self._retire_absent(matched, now)
+        self._hex_index = frozenset(
+            h for c in self._cards.values() if not c["retired"] for h in c["hexes"]
+        )
+
+    def _new_card(self, group: dict, channel_id: str, now: float) -> dict:
+        card = {
+            "message_id": "", "channel": channel_id, "body": "",
+            "hexes": set(group["hexes"]), "group": group, "created": now,
+            "updated": now, "seen": now, "lost": False, "lost_at": 0.0,
+            "retired": False, "timeline": collections.deque(maxlen=12),
+            "news": False, "bumped_at": now,
+            "status": "", "status_pending": "", "status_count": 0,
+        }
+        card["timeline"].append((now, "\U0001f4e1", "first tracked · " + (
+            _ctx(group["members"][0]).get("where") or "position unknown")))
+        self._absorb_pending(card)
+        return card
+
+    def _absorb_pending(self, card: dict) -> None:
+        moved = []
+        for hex_ in card["hexes"]:
+            moved += list(self._pending.pop(hex_, ()))
+        if moved:
+            merged = sorted(list(card["timeline"]) + moved, key=lambda e: e[0])
+            card["timeline"].clear()
+            card["timeline"].extend(merged)
+
+    def _track_status(self, card: dict, group: dict, now: float) -> None:
+        """Timeline the moment a sortie turns inbound / outbound / lands.
+
+        Needs the same answer on two board refreshes in a row, so a jet
+        orbiting at constant range doesn't flip-flop on the card.
+        """
+        if group["formation"] and group["size"] >= 2:
+            return
+        ctx = _ctx(group["members"][0])
+        st = ctx.get("status") or ""
+        if not st or st == card["status"]:
+            card["status_pending"], card["status_count"] = "", 0
+            return
+        if st == card["status_pending"]:
+            card["status_count"] += 1
+        else:
+            card["status_pending"], card["status_count"] = st, 1
+        if card["status_count"] < 2:
+            return
+        first = not card["status"]
+        card["status"] = st
+        card["status_pending"], card["status_count"] = "", 0
+        if first and st == "crossing":
+            return
+        label = geo_context.STATUS_LABEL.get(st, st).lower()
+        where = ctx.get("where") or ""
+        card["timeline"].append((now, "\U0001f9ed", f"now {label}" + (f" · {where}" if where else "")))
+        if st in ("inbound", "outbound", "ground"):
+            card["news"] = True
 
     def _match(self, group: dict, taken: set) -> str:
         """Reuse the card sharing the most aircraft with this group.
@@ -2078,31 +2450,49 @@ class _AdsbLiveCards:
                 best, best_key = overlap, key
         if best_key is not None:
             return best_key
-        return group["key"] or (min(hexes) if hexes else f"card{len(self._cards)}")
+        base = group["key"] or (min(hexes) if hexes else "card")
+        key, n = base, 1
+        # A retired card keeps its key (and its message) — a later sortie by
+        # the same aircraft gets a fresh card rather than resurrecting it.
+        while key in self._cards:
+            n += 1
+            key = f"{base}#{n}"
+        return key
 
     def _retire_absent(self, matched: set, now: float) -> None:
         for key, card in list(self._cards.items()):
             if key in matched or card["retired"]:
                 continue
             if not card["lost"]:
-                body, embed = self._embed(card["group"], now, lost=True)
+                card["timeline"].append((now, "\U0001f507", "out of range"))
+                body, embed = self._embed(card, card["group"], now, lost=True)
                 if body != card["body"]:
                     card["body"] = body
                     _enqueue_discord(card["channel"], embed=embed, message_id=card["message_id"])
                 card.update(lost=True, lost_at=now)
             elif now - card["lost_at"] >= config.ADSB_CARD_RETIRE_SEC:
                 card["retired"] = True
+        # Keep memory bounded over a long run.
+        retired = [k for k, c in self._cards.items() if c["retired"]]
+        for k in retired[:-50]:
+            self._cards.pop(k, None)
 
-    def _embed(self, group: dict, now: float, lost: bool) -> tuple:
+    # -- rendering ----------------------------------------------------------
+
+    def _embed(self, card: dict, group: dict, now: float, lost: bool) -> tuple:
         formation = group["formation"] and group["size"] >= 2
         icon = "\U0001f507" if lost else ("\U0001f3af" if group["in_zone"] else "\U0001f4e1")
         label, typ, members = group["label"], group["family"] or "?", group["members"]
+        lead = members[0]
+        ctx = _ctx(lead)
 
         if formation:
             head = f"{icon} {label} formation · {group['size']}× {typ}"
         else:
-            subtype = members[0].get("type") or members[0].get("desc") or ""
+            subtype = lead.get("desc") or lead.get("type") or ""
             head = f"{icon} {label}" + (f" — {subtype}" if subtype else "")
+        if lost:
+            head += " · last seen"
 
         lines = []
         if group["title"]:
@@ -2114,31 +2504,53 @@ class _AdsbLiveCards:
                     f"{group['alt_min']:,} ft" if group["alt_min"] == group["alt_max"]
                     else f"{group['alt_min']:,}–{group['alt_max']:,} ft"
                 )
-            if group["dist_nm"] is not None and group["bearing"] is not None:
-                summary.append(
-                    f"{group['dist_nm']:.0f} nm {geo.compass_point(group['bearing'])} "
-                    f"of {config.ADSB_HOME_ICAO}"
-                )
-            lines.append(" · ".join(summary))
+            if ctx.get("where"):
+                summary.append(ctx["where"])
+            lines.append(("\U0001f4cd " if not lost else "") + " · ".join(summary))
             for m in members[:8]:
-                lines.append(f"• **{_member_label(m)}** — {_card_position_line(m) or '?'}")
+                mctx = _ctx(m)
+                bits = [b for b in (mctx.get("alt"), mctx.get("where_short")) if b]
+                lines.append(f"• **{_member_label(m)}** — {' · '.join(bits) or _card_position_line(m) or '?'}")
             if group["size"] > 8:
                 lines.append(f"…and {group['size'] - 8} more")
         else:
-            pos = _card_position_line(members[0])
+            where = ctx.get("where") or _card_position_line(lead)
+            alt = ctx.get("alt") or ""
+            pos = " · ".join(b for b in (f"**{where}**" if where else "", alt) if b)
             if pos:
-                lines.append(pos)
+                lines.append(("\U0001f4cd " if not lost else "Last position: ") + pos)
+            if ctx.get("motion") and not lost:
+                lines.append(f"↗️ {ctx['motion']}")
+            if ctx.get("status_text") and not lost:
+                lines.append(f"\U0001f9ed {ctx['status_text']}")
+            if ctx.get("next") and not lost:
+                lines.append(f"⏩ {ctx['next']}")
         if group.get("zone_names") and not lost:
             lines.append("\U0001f6e1️ In " + ", ".join(group["zone_names"]))
         heard = next((m.get("heard") for m in members if m.get("heard")), None)
         if heard and not lost:
             lines.append(f"\U0001f4fb {_heard_text(heard)}")
         if lost:
-            when = datetime.fromtimestamp(now, _AEST).strftime("%H:%M")
+            when = datetime.fromtimestamp(card.get("seen") or now, _AEST).strftime("%H:%M")
             lines.append(f"_No longer in range — last tracked ~{when}._")
-        globe = members[0].get("url") or ""
-        if globe:
-            lines.append(f"[Track on globe.adsbexchange.com]({globe})")
+
+        timeline = list(card["timeline"])[-self.TIMELINE_SHOWN:]
+        if timeline:
+            lines.append("")
+            lines.append("**Timeline**")
+            for at, ticon, text in timeline:
+                hhmm = datetime.fromtimestamp(at, _AEST).strftime("%H:%M")
+                lines.append(f"`{hhmm}` {ticon} {text}"[:180])
+
+        links = []
+        web = _web_link(lead.get("hex", ""))
+        if web:
+            links.append(f"[Live map]({web})")
+        if lead.get("url"):
+            links.append(f"[globe.adsbexchange.com]({lead['url']})")
+        if links:
+            lines.append("")
+            lines.append(" · ".join(links))
 
         colour = (
             _CARD_COLOURS["lost"] if lost
@@ -2146,11 +2558,15 @@ class _AdsbLiveCards:
             else _CARD_COLOURS["mil"] if group["military"]
             else _CARD_COLOURS["prob"]
         )
+        age = max(0, int(now - (lead.get("last_seen") or now)))
+        footer = f"updated {_now_ts()}"
+        if not lost:
+            footer += f" · last contact {age}s ago"
         embed = {
             "title": head[:256],
             "description": "\n".join(lines)[:4096],
             "color": colour,
-            "footer": {"text": f"updated {_now_ts()} · data adsb.fi"},
+            "footer": {"text": f"{footer} · data adsb.fi"},
             "timestamp": _now_iso(),
         }
         fields = []
@@ -2158,14 +2574,13 @@ class _AdsbLiveCards:
             fields.append({"name": "Aircraft", "value": str(group["size"]), "inline": True})
             fields.append({"name": "Type", "value": typ, "inline": True})
         else:
-            m0 = members[0]
-            if m0.get("reg"):
-                fields.append({"name": "Registration", "value": m0["reg"], "inline": True})
-            if m0.get("type"):
-                fields.append({"name": "Type", "value": m0["type"], "inline": True})
-            if m0.get("squawk"):
-                fields.append({"name": "Squawk", "value": m0["squawk"], "inline": True})
-        reasons = members[0].get("reasons")
+            if lead.get("reg"):
+                fields.append({"name": "Registration", "value": lead["reg"], "inline": True})
+            if lead.get("type"):
+                fields.append({"name": "Type", "value": lead["type"], "inline": True})
+            if lead.get("squawk"):
+                fields.append({"name": "Squawk", "value": lead["squawk"], "inline": True})
+        reasons = lead.get("reasons")
         if reasons:
             fields.append({"name": "Matched on", "value": reasons[:1024], "inline": False})
         if fields:
@@ -2174,6 +2589,31 @@ class _AdsbLiveCards:
         # Change-detection key: what a reader would see, minus the footer clock
         # (so an unmoved aircraft is not re-edited every single poll).
         return head + "|" + "\n".join(lines), embed
+
+
+def _ctx(row: dict) -> dict:
+    """The plain-English position block for a board row (see geo_context)."""
+    ctx = row.get("ctx")
+    if ctx:
+        return ctx
+    try:
+        return geo_context.summarise(row)
+    except Exception:
+        return {}
+
+
+def _web_link(hex_: str = "", relative: bool = False) -> str:
+    """Deep link into the web app for one aircraft, when its URL is known.
+
+    relative=True gives a link the app's service worker resolves against its
+    own scope (for push notifications), so it works without WEB_PUBLIC_URL.
+    """
+    base = (config.WEB_PUBLIC_URL or "").rstrip("/")
+    if not base:
+        if relative:
+            return f"./#hex={hex_}" if hex_ else "./"
+        return ""
+    return f"{base}/#hex={hex_}" if hex_ else f"{base}/"
 
 
 _adsb_live_cards: Optional["_AdsbLiveCards"] = None
@@ -2218,6 +2658,34 @@ def _broadcast_adsb_board(board: dict) -> None:
         _enqueue_discord(channel_id, embed=embed, message_id=message_id)
     else:
         _enqueue_discord(channel_id, embed=embed)
+
+
+def _card_timeline(hex_: str) -> list:
+    """Card timeline entries for the web app's aircraft detail view."""
+    if _adsb_live_cards is None:
+        return []
+    try:
+        return _adsb_live_cards.timeline_for(hex_)
+    except Exception:
+        return []
+
+
+def _push_listener(notifier):
+    """activity.FEED listener: forward notable items to phone push.
+
+    Each device filters by category inside the notifier. Informational items
+    (level 0) stay in the web app's Alerts tab and never buzz a phone.
+    """
+    def listener(item: dict) -> None:
+        if item.get("level", 0) < activity.LEVEL_NOTABLE:
+            return
+        notifier.notify(
+            item["category"], item["title"], item.get("body", ""),
+            url=item.get("url") or _web_link(item.get("hex", ""), relative=True),
+            tag=(f"{item['category']}-{item['hex']}" if item.get("hex") else ""),
+            urgent=item.get("level", 0) >= activity.LEVEL_URGENT,
+        )
+    return listener
 
 
 def _announce_map_urls() -> None:
@@ -2353,6 +2821,13 @@ def _process_radio_intel(
                 "at": now, "icao": icao, "station": station_name, "text": text[:300],
                 "callsign": m.callsign.canonical, "recording": rec_name,
             })
+            if _adsb_live_cards is not None and (
+                m.track.classification.interesting or m.roles
+            ):
+                quote = text if len(text) <= 90 else text[:88] + "…"
+                _adsb_live_cards.note(
+                    m.track.hex, "\U0001f4fb", f"heard on {icao}: “{quote}”", at=now, news=True,
+                )
         flag = radio_intel.should_flag(m, tier) and (
             tier >= TIER_EMERGENCY
             or _radio_cooldown.ready((m.callsign.canonical, icao), now)
@@ -2525,6 +3000,31 @@ def _send_military_radio(
     }
     _enqueue_discord(channel_id, embed=embed, priority=True)
     return fresh
+
+
+def _publish_radio_activity(text: str, icao: str, station_name: str, tier: int,
+                            military: list) -> None:
+    """Radio calls worth a glance on the phone: emergencies, strong military
+    callsigns, and (opt-in per device) interest-tier keyword hits."""
+    quote = text if len(text) <= 300 else text[:298] + "…"
+    strong = [m for m in military or [] if m.strong]
+    if tier >= TIER_EMERGENCY:
+        matched = ", ".join(_matched_keywords(text, KEYWORDS_EMERGENCY)) or "Emergency"
+        activity.publish("emergency", f"\U0001f6a8 {matched.upper()} on {icao} {station_name}",
+                         quote, level=activity.LEVEL_URGENT, url=_web_link(),
+                         key=f"{icao}:{text[:60]}", dedupe_sec=60)
+    elif strong:
+        labels = ", ".join(dict.fromkeys(m.label for m in strong))
+        detail = " · ".join(b for b in (strong[0].aircraft, strong[0].squadron) if b)
+        activity.publish("military", f"\U0001f4fb {labels} heard on {icao}",
+                         (f"{detail}\n" if detail else "") + quote,
+                         level=activity.LEVEL_NOTABLE, url=_web_link(),
+                         key=labels.upper(), dedupe_sec=config.MILITARY_RADIO_COOLDOWN_SEC)
+    elif tier >= TIER_INTEREST:
+        labels = ", ".join(_matched_keywords(text, KEYWORDS_INTEREST)) or "Interest"
+        activity.publish("radio", f"\U0001f534 {labels} on {icao} {station_name}", quote,
+                         level=activity.LEVEL_NOTABLE, url=_web_link(),
+                         key=f"{icao}:{text[:60]}", dedupe_sec=120)
 
 
 # --- pinned zone board ------------------------------------------------------
@@ -2734,6 +3234,7 @@ _ra_flush_timer: Optional[threading.Timer] = None
 _ra_failing: set = set()          # areas whose watch currently reports an outage
 _ra_failing_lock = threading.Lock()
 _RA_COALESCE_SEC = 4.0
+_ra_schedule: Optional["restricted_area.NotamSchedule"] = None
 
 
 def _ra_label(area: str) -> str:
@@ -2813,6 +3314,42 @@ def _ra_area_lines(area: str, status, now: datetime, upcoming_max: int = 2,
     return lines
 
 
+def _discord_ts(dt: datetime, style: str = "t") -> str:
+    """Discord's <t:…> markup: rendered in the reader's own time zone, and
+    style R ("in 45 minutes") counts down live without us re-editing."""
+    return f"<t:{int(dt.timestamp())}:{style}>"
+
+
+def _ra_windows(areas, statuses: dict, now: datetime) -> list:
+    """Upcoming NOTAM'd windows, areas sharing one window merged, soonest first:
+    [{'start', 'end', 'areas': [...], 'periods': {area: RaPeriod}}]."""
+    out: dict = {}
+    for area in areas:
+        st = statuses.get(area)
+        if st is None:
+            continue
+        for p in st.periods:
+            if p.start <= now:
+                continue
+            key = (p.start.replace(second=0, microsecond=0), p.end.replace(second=0, microsecond=0))
+            w = out.setdefault(key, {"start": p.start, "end": p.end, "areas": [], "periods": {}})
+            w["areas"].append(area)
+            w["periods"][area] = p
+    return [out[k] for k in sorted(out)]
+
+
+def _ra_level(areas, statuses: dict, now: datetime) -> dict:
+    """{'active': [areas], 'today': [windows starting later today], 'upcoming': [windows]}."""
+    active = [a for a in areas if statuses.get(a) is not None and statuses[a].is_active(now)]
+    windows = _ra_windows(areas, statuses, now)
+    today = now.astimezone(_AEST).date()
+    return {
+        "active": active,
+        "today": [w for w in windows if w["start"].astimezone(_AEST).date() == today],
+        "upcoming": windows,
+    }
+
+
 def _ra_board_embed(areas: list, statuses: dict, checked: Optional[datetime] = None,
                     next_check: Optional[datetime] = None, error: str = "") -> dict:
     title = f"\U0001f6e1️ {_RA_BOARD_MARKER} — {_ra_group_name(areas)}"
@@ -2822,8 +3359,18 @@ def _ra_board_embed(areas: list, statuses: dict, checked: Optional[datetime] = N
     now = checked or datetime.now(timezone.utc)
     active = [a for a in areas if statuses.get(a) is not None and statuses[a].is_active(now)]
     lines = []
+    level = _ra_level(areas, statuses, now)
     if active:
         lines.append(f"\U0001f534 **{_ra_compact(active)} ACTIVE**")
+    elif level["today"]:
+        # The case that used to read "All deactivated" right up to the start.
+        nxt = level["today"][0]
+        lines.append(f"\U0001f7e0 **{_ra_compact(nxt['areas'])} ACTIVE TODAY "
+                     f"{_ra_local(nxt['start'])}–{_ra_local(nxt['end'])}** · starts {_discord_ts(nxt['start'], 'R')}")
+    elif level["upcoming"]:
+        nxt = level["upcoming"][0]
+        lines.append(f"\U0001f7e2 **Deactivated now** · next: **{_ra_compact(nxt['areas'])}** "
+                     f"{_ra_local(nxt['start'], True)}–{_ra_local(nxt['end'])} ({_discord_ts(nxt['start'], 'R')})")
     else:
         lines.append("\U0001f7e2 **All deactivated**")
     lines.append("")
@@ -2841,7 +3388,7 @@ def _ra_board_embed(areas: list, statuses: dict, checked: Optional[datetime] = N
     return {
         "title": title,
         "description": "\n".join(lines)[:3800],
-        "color": 0xE74C3C if active else 0x2ECC71,
+        "color": 0xE74C3C if active else (0xE67E22 if level["today"] else 0x2ECC71),
         "footer": {"text": footer},
         "timestamp": _now_iso(),
     }
@@ -3008,8 +3555,136 @@ def _ra_post_events(channel_id: str, items: list) -> None:
         _enqueue_discord(DISCORD_ALERTS_CHANNEL_ID, embed=dict(embed), priority=important)
     detail = " ".join(desc + [f"{f['name']}: {f['value']}" for f in fields])
     _post_telegram(f"<b>{html.escape(headline)}</b>\n{html.escape(detail)}")
+    try:
+        activity.publish(
+            "restricted", f"\U0001f6e1 {headline} — {_ra_group_name(areas)}",
+            "\n".join(f"{f['name']}: {f['value']}" for f in fields)[:400],
+            level=activity.LEVEL_URGENT if acts else activity.LEVEL_NOTABLE,
+            url=_web_link(), key=headline, dedupe_sec=120,
+        )
+    except Exception:
+        pass
     if _display_ref is not None:
         _display_ref.log(Text(f"\U0001f6e1 {headline}", style="bold red" if acts else "bold green"))
+
+
+_RA_SCHEDULE_HEAD = {
+    restricted_area.EV_SCHEDULED: ("\U0001f4c5", "NOTAM published"),
+    restricted_area.EV_CHANGED: ("✏️", "NOTAM changed"),
+    restricted_area.EV_CANCELLED: ("❎", "NOTAM cancelled"),
+    restricted_area.EV_TODAY: ("☀️", "Active today"),
+    restricted_area.EV_REMINDER: ("⏰", "Going active soon"),
+}
+
+
+def _ra_schedule_embed(kind: str, areas: list, period, previous, now: datetime) -> tuple:
+    """(plain headline, embed) for one grouped schedule event.
+
+    The headline is plain text (embed titles, message content and Telegram
+    don't render Discord's <t:…> markup); the description carries the live
+    countdown.
+    """
+    icon, what = _RA_SCHEDULE_HEAD[kind]
+    names = _ra_compact(areas)
+    window = f"{_ra_local(period.start, True)} → {_ra_local(period.end)}"
+    hhmm = f"{_ra_local(period.start)}–{_ra_local(period.end)}"
+    when = _discord_ts(period.start, "R")
+    mins = max(0, round((period.start - now).total_seconds() / 60))
+    if kind == restricted_area.EV_CANCELLED:
+        headline = f"{icon} {names} activation {window} cancelled"
+        desc = f"The NOTAM'd activation **{window}** is no longer listed by NAIPS."
+    elif kind == restricted_area.EV_CHANGED:
+        headline = f"{icon} {names} NOTAM changed — now {window}"
+        was = (f"{_ra_local(previous.start, True)} → {_ra_local(previous.end)}"
+               if previous is not None else "?")
+        desc = f"Now **ACTIVE {window}** (was {was}) · starts {when}."
+    elif kind == restricted_area.EV_REMINDER:
+        headline = f"{icon} {names} goes ACTIVE in {mins} min ({hhmm})"
+        desc = f"**{names}** active **{window}** — starts {when}."
+    elif kind == restricted_area.EV_TODAY:
+        headline = f"{icon} {names} ACTIVE today {hhmm}"
+        desc = f"**{names}** active **{window}** — starts {when}."
+    else:
+        headline = f"{icon} {names} will be ACTIVE {window}"
+        desc = f"New NOTAM: **{names}** active **{window}** — starts {when}."
+    fields = []
+    for area in areas:
+        watch = _ra_watches.get(area)
+        st = watch.last_status if watch is not None else None
+        limits = (f"{period.lower or '?'} – {period.upper or '?'}"
+                  if (period.lower or period.upper) else (st.limits() if st else ""))
+        notam = f" · NOTAM {period.notam}" if period.notam else ""
+        fields.append({"name": _ra_short(area), "value": f"{limits}{notam}" or "—", "inline": True})
+    embed = {
+        "title": f"{headline} — {_ra_group_name(areas)}"[:250],
+        "description": desc,
+        "color": 0xE74C3C if kind == restricted_area.EV_REMINDER
+        else 0x95A5A6 if kind == restricted_area.EV_CANCELLED else 0xE67E22,
+        "fields": fields[:25],
+        "footer": {"text": f"{_now_ts()} · {what} · source NAIPS"},
+        "timestamp": _now_iso(),
+    }
+    return headline, embed
+
+
+def _ra_post_schedule(events: list) -> None:
+    """Post NOTAM schedule news (published / changed / cancelled / today /
+    reminder), merged so R638A/B/C on one window is one message."""
+    if not events:
+        return
+    now = datetime.now(timezone.utc)
+    for kind, areas, period, previous in restricted_area.group_schedule_events(events):
+        by_channel: dict = {}
+        for a in areas:
+            by_channel.setdefault(config.RA_DISCORD_CHANNELS.get(a, ""), []).append(a)
+        for channel_id, chan_areas in by_channel.items():
+            plain, embed = _ra_schedule_embed(kind, chan_areas, period, previous, now)
+            ping = config.RA_SCHEDULE_PING and kind != restricted_area.EV_CANCELLED
+            if channel_id:
+                _enqueue_discord(
+                    channel_id, content=f"@here **{plain}**" if ping else None,
+                    embed=dict(embed), priority=True,
+                    allowed_mentions={"parse": ["everyone"]} if ping else None,
+                )
+            if DISCORD_ALERTS_CHANNEL_ID and DISCORD_ALERTS_CHANNEL_ID != channel_id:
+                _enqueue_discord(DISCORD_ALERTS_CHANNEL_ID, embed=dict(embed), priority=True)
+            _post_telegram(f"<b>{html.escape(plain)}</b>")
+            activity.publish(
+                "restricted", f"\U0001f6e1 {plain}",
+                f"{_ra_group_name(chan_areas)} · {_ra_local(period.start, True)} → "
+                f"{_ra_local(period.end)}" + (f" · NOTAM {period.notam}" if period.notam else ""),
+                level=activity.LEVEL_NOTABLE, url=_web_link(),
+                key=f"{kind}:{plain}", dedupe_sec=300,
+            )
+            if _display_ref is not None:
+                _display_ref.log(Text(f"\U0001f6e1 {plain}", style="bold yellow"))
+    # The board's headline depends on the schedule too.
+    for channel_id in _ra_channel_areas():
+        with _ra_board_lock:
+            _ra_render_board(channel_id)
+
+
+def _ra_on_result(result: dict) -> None:
+    """StatusCache hook: every fresh NAIPS answer updates the schedule."""
+    if _ra_schedule is None:
+        return
+    try:
+        _ra_post_schedule(_ra_schedule.update(result))
+    except Exception as exc:
+        if _display_ref is not None:
+            _display_ref.log(Text(f"⚠ NOTAM schedule update failed: {exc}", style="dim yellow"))
+
+
+def _ra_schedule_loop(state: SharedState) -> None:
+    """Minute tick for the time-based schedule news (reminders, morning recap)."""
+    while not state.stop_event.wait(60):
+        if _ra_schedule is None:
+            continue
+        try:
+            _ra_post_schedule(_ra_schedule.tick())
+        except Exception as exc:
+            if _display_ref is not None:
+                _display_ref.log(Text(f"⚠ NOTAM schedule tick failed: {exc}", style="dim yellow"))
 
 
 def _ra_error(area: str, message: str) -> None:
@@ -3050,13 +3725,22 @@ def _ra_get_cache() -> "restricted_area.StatusCache":
         _ra_cache = restricted_area.StatusCache(
             list(config.RA_WATCH),
             fetch=lambda areas: restricted_area.fetch_status(areas, hours=hours),
+            on_result=_ra_on_result,
         )
     return _ra_cache
 
 
 def _start_ra_watches(state: SharedState) -> None:
+    global _ra_schedule
     window = restricted_area.parse_window(config.RA_WATCH_HOURS)
     os.makedirs(os.path.dirname(config.RA_STATE_FILE), exist_ok=True)
+    if config.RA_SCHEDULE_ENABLED:
+        _ra_schedule = restricted_area.NotamSchedule(
+            tz=config.TIMEZONE, reminder_min=config.RA_REMINDER_MIN,
+            brief_time=window[0], state_path=config.RA_SCHEDULE_FILE,
+        )
+        threading.Thread(target=_ra_schedule_loop, args=(state,), daemon=True,
+                         name="ra-schedule").start()
     cache = _ra_get_cache()
     for area in config.RA_WATCH:
         watch = restricted_area.RestrictedAreaWatch(
@@ -3123,6 +3807,74 @@ def _ra_command_text(arg: str = "") -> str:
                      f"{int(config.RA_IDLE_INTERVAL_MIN)} min idle / "
                      f"{int(config.RA_ACTIVE_INTERVAL_MIN)} min while active</i>")
     return "\n".join(lines)
+
+
+def _ra_snapshot() -> dict:
+    """Restricted-area picture for the web app's banner and panel."""
+    if not config.RA_WATCH_ENABLED:
+        return {"enabled": False}
+    statuses, checked = {}, None
+    for area in config.RA_WATCH:
+        watch = _ra_watches.get(area)
+        if watch is not None and watch.last_status is not None:
+            statuses[area] = watch.last_status
+            if watch.last_checked and (checked is None or watch.last_checked > checked):
+                checked = watch.last_checked
+    if not statuses and _ra_cache is not None and _ra_cache.result:
+        statuses, checked = dict(_ra_cache.result), _ra_cache.fetched_at
+    now = datetime.now(timezone.utc)
+    areas = list(config.RA_WATCH)
+    level = _ra_level(areas, statuses, now)
+
+    def win(w):
+        return {"areas": w["areas"], "name": _ra_group_name(w["areas"]),
+                "start": w["start"].timestamp(), "end": w["end"].timestamp(),
+                "start_text": _ra_local(w["start"], True), "end_text": _ra_local(w["end"]),
+                "notams": [p.notam for p in w["periods"].values() if p.notam],
+                "limits": {a: (f"{p.lower} – {p.upper}" if (p.lower or p.upper) else "")
+                           for a, p in w["periods"].items()}}
+
+    rows = []
+    for area in areas:
+        st = statuses.get(area)
+        row = {"area": area, "label": config.RA_LABELS.get(area, ""),
+               "conditional": config.RA_CONDITIONAL.get(area, ""), "known": st is not None,
+               "active": bool(st and st.is_active(now)), "until": None, "limits": "", "notam": ""}
+        if st is not None:
+            cur = st.active_period(now)
+            if cur:
+                row.update(until=cur.end.timestamp(), limits=st.limits(cur), notam=cur.notam)
+            else:
+                row["limits"] = st.limits()
+        rows.append(row)
+    if level["active"]:
+        state = "active"
+        cur = [r for r in rows if r["active"]]
+        until = min((r["until"] for r in cur if r["until"]), default=None)
+        headline = f"{_ra_compact(level['active'])} ACTIVE" + (
+            f" until {datetime.fromtimestamp(until, _AEST).strftime('%H:%M')}" if until else "")
+    elif level["today"]:
+        state = "today"
+        w = level["today"][0]
+        headline = (f"{_ra_compact(w['areas'])} ACTIVE TODAY "
+                    f"{_ra_local(w['start'])}–{_ra_local(w['end'])}")
+    elif level["upcoming"]:
+        state = "upcoming"
+        w = level["upcoming"][0]
+        headline = (f"Deactivated · next {_ra_compact(w['areas'])} "
+                    f"{_ra_local(w['start'], True)}–{_ra_local(w['end'])}")
+    elif statuses:
+        state, headline = "clear", "All deactivated"
+    else:
+        state, headline = "unknown", "Waiting for NAIPS"
+    return {
+        "enabled": True, "state": state, "headline": headline,
+        "group": _ra_group_name(areas), "areas": rows,
+        "windows": [win(w) for w in level["upcoming"][:6]],
+        "checked": checked.timestamp() if checked else None,
+        "watch_hours": config.RA_WATCH_HOURS,
+        "zone": "evans_head",
+    }
 
 
 _RA_STATUS_WORDS = {"status", "ra", "ra status", "restricted", "restricted areas",
@@ -4301,6 +5053,10 @@ def main() -> None:
 
     log_dir = Path(__file__).parent / "logs"
     log_dir.mkdir(exist_ok=True)
+    try:
+        _backfill_transcript_feed(log_dir)
+    except Exception:
+        pass  # a cosmetic warm start for the web app's Radio tab, never fatal
     log_file = log_dir / f"atc_{datetime.now(timezone.utc).astimezone(_AEST).strftime('%Y-%m-%d')}.log"
 
     recordings_dir = Path(__file__).parent / "recordings"
@@ -4409,14 +5165,20 @@ def main() -> None:
             ).start()
 
             if config.ADSB_WEB_ENABLED:
+                web_log = lambda msg, warn=False: display.log(  # noqa: E731
+                    Text(msg, style="dim yellow" if warn else "dim cyan"))
+                push = adsb_web.make_push_bridge(on_log=web_log)
+                if push.enabled:
+                    activity.FEED.subscribe(_push_listener(push.notifier))
                 threading.Thread(
                     target=adsb_web.serve,
                     args=(_adsb_poller, state.stop_event),
                     kwargs={
                         "notes_provider": recent_transcripts,
-                        "on_log": lambda msg, warn=False: display.log(
-                            Text(msg, style="dim yellow" if warn else "dim cyan")
-                        ),
+                        "ra_provider": _ra_snapshot,
+                        "timeline_provider": _card_timeline,
+                        "push": push,
+                        "on_log": web_log,
                     },
                     daemon=True,
                     name="adsb-web",
