@@ -321,7 +321,7 @@ class PushNotifier:
         """Send one message now; returns how many devices accepted it."""
         if not self._rate_ok(msg.get("urgent", False)):
             return 0
-        payload = json.dumps({k: msg[k] for k in ("title", "body", "url", "tag", "category", "ts")},
+        payload = json.dumps({k: msg.get(k) for k in ("title", "body", "url", "tag", "category", "ts", "urgent")},
                              separators=(",", ":")).encode("utf-8")
         ok = 0
         for sub in self.store.all():

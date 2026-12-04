@@ -17,6 +17,11 @@ import military_callsigns as M
 
 failures: list[str] = []
 
+# The formation memory (MILITARY_STICKY_SEC) makes results depend on what was
+# heard before; it has its own section below, and is off everywhere else.
+_STICKY = config.MILITARY_STICKY_SEC
+config.MILITARY_STICKY_SEC = 0
+
 
 def check(label: str, got, want) -> None:
     if got != want:
@@ -187,6 +192,34 @@ else:
 
 
 # ---------------------------------------------------------------------------
+print("\nFormation memory — a bare callsign after a definite hit")
+config.MILITARY_STICKY_SEC = _STICKY
+_reg = M.Registry()
+_carbine = [
+    # Brisbane Centre, 4 Dec 2026: only the first of these named the type.
+    (0, "Stations in the Byron Bay area, load jet route, carbine, a formation of two F-18s tracking coasts."),
+    (394, "Carbine Brisbane Centre."),
+    (412, "Carbine, Brisbane Centre remain outside class, Charlie Earth, please stand by."),
+    (644, "Carbine, vacation controlled airspace and three miles control services terminated"),
+    (733, "Carbine traffic twelve o'clock one two miles, maneuvering currently southbound four thousand"),
+]
+for t, text in _carbine:
+    got = [(m.callsign, m.strong) for m in _reg.match(text, now=1_000_000 + t)]
+    check(f"CARBINE strong at +{t}s", got, [("CARBINE", True)])
+check("bare 'Carbine' alone does not fire on a fresh registry",
+      [m.callsign for m in M.Registry().match("Carbine Brisbane Centre.", now=0)], [])
+check("fast-jet words count as military context",
+      [(m.callsign, m.strong) for m in M.Registry().match("carbine, a formation of two F-18s", now=0)],
+      [("CARBINE", True)])
+check("memory expires", [m.callsign for m in _reg.match("Carbine Brisbane Centre.", now=1_000_000 + 733 + _STICKY + 1)], [])
+_reg.match("carbine, a formation of two F-18s", now=2_000_000)
+check("memory needs the callsign to open the call",
+      [m.callsign for m in _reg.match("joining final for the carbine range", now=2_000_060)], [])
+check("memory ignores a registration read-back",
+      [m.callsign for m in _reg.match("Carbine Golf Kilo Delta", now=2_000_060)], [])
+config.MILITARY_STICKY_SEC = 0
+
+
 print("\n#mil-tracker routing for radio callsigns")
 import atc_tracker as A
 

@@ -796,6 +796,9 @@ DISCORD_CHANNEL_MILITARY = os.environ.get("DISCORD_CHANNEL_MILITARY", "")
 # stations, because one sortie talks to Centre, Approach and Tower in turn.
 MILITARY_RADIO_TO_MIL_CHANNEL = _flag("MILITARY_RADIO_TO_MIL_CHANNEL", "1")
 MILITARY_RADIO_COOLDOWN_SEC = _num("MILITARY_RADIO_COOLDOWN_SEC", 600)
+# After a callsign is heard as a definite military hit, later bare mentions of
+# it ("Carbine, Brisbane Centre") count as definite too, for this long.
+MILITARY_STICKY_SEC = _num("MILITARY_STICKY_SEC", 5400)
 DISCORD_CHANNEL_FLIGHTS = os.environ.get("DISCORD_CHANNEL_FLIGHTS", "")
 # #airspace-watch: radio callsign flags, zone entries/exits, predicted entries,
 # the pinned zone board and the daily digest. Falls back to #alerts.
@@ -850,6 +853,30 @@ WEBPUSH_SUBJECT = _str("WEBPUSH_SUBJECT", "mailto:atc-tracker@example.com")
 WEBPUSH_VAPID_FILE = _str("WEBPUSH_VAPID_FILE", os.path.join(_DATA_DIR, "vapid_private.pem"))
 WEBPUSH_SUBS_FILE = _str("WEBPUSH_SUBS_FILE", os.path.join(_DATA_DIR, "push_subscriptions.json"))
 WEBPUSH_MAX_PER_MIN = _int("WEBPUSH_MAX_PER_MIN", 20)
+
+# ---------------------------------------------------------------------------
+# Loud phone alerts (phone_alert.py) — for when the phone is silenced or in a
+# Focus mode and an ordinary notification would go unnoticed.
+#
+# Pushover (https://pushover.net, one-off purchase after a 30-day trial) is
+# the one that works on iPhone: emergency priority repeats until you
+# acknowledge it, and with Critical Alerts turned on in the Pushover app it
+# sounds through the mute switch and Focus. ntfy (https://ntfy.sh, free) is a
+# good Android alternative; NTFY_URL is the full topic URL.
+# ---------------------------------------------------------------------------
+PUSHOVER_APP_TOKEN = _str("PUSHOVER_APP_TOKEN", "")
+PUSHOVER_USER_KEY = _str("PUSHOVER_USER_KEY", "")
+PUSHOVER_RETRY_SEC = _int("PUSHOVER_RETRY_SEC", 60)       # repeat an alarm this often…
+PUSHOVER_EXPIRE_SEC = _int("PUSHOVER_EXPIRE_SEC", 1800)   # …for up to this long
+PUSHOVER_ALARM_SOUND = _str("PUSHOVER_ALARM_SOUND", "siren")
+NTFY_URL = _str("NTFY_URL", "")
+NTFY_TOKEN = _str("NTFY_TOKEN", "")
+# Categories (as in webpush.CATEGORIES) that reach the phone at all, and the
+# ones that ring as an alarm. Urgent items (emergencies, an area going active)
+# always ring.
+PHONE_ALERT_CATEGORIES = _str("PHONE_ALERT_CATEGORIES", "emergency,military,restricted")
+PHONE_ALARM_CATEGORIES = _str("PHONE_ALARM_CATEGORIES", "emergency,military")
+PHONE_ALARM_MAX_PER_HOUR = _int("PHONE_ALARM_MAX_PER_HOUR", 6)
 
 # Same composition rule as DISCORD_ENABLED: the feature is on only when it has
 # somewhere to send its output.

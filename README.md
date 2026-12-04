@@ -308,6 +308,8 @@ The register lives in `data/military_callsigns.db` (SQLite, git-ignored) and a b
 | `data/english_lookalikes.txt` | English words within reach of a callsign are never fuzzy-matched |
 | Flight-number rule | An everyday-word callsign must be followed by a number — real traffic says "Falcon one one", not "Falcon" |
 
+**Formation memory.** Formations often go by the bare callsign once the controller has introduced them: "Carbine, a formation of two F-18s…" then "Carbine, Brisbane Centre", "Carbine traffic twelve o'clock". CARBINE is also an English word, so those later calls used to be dropped. Now, for `MILITARY_STICKY_SEC` (90 minutes) after a callsign is a strong hit, a transmission that *opens* with that callsign is strong too. Mid-sentence mentions still need the usual evidence, so "final for Marina Mirage" stays quiet. Fast-jet words ("F-18s", "Super Hornet", "fighters", "low jet route") count as military context.
+
 Tuning and inspection:
 
 ```bash
@@ -511,6 +513,30 @@ Tapping a notification opens the app on that aircraft. Notifications are rate-li
 - No file serving: a fixed set of routes, and unknown paths return 404. Strict Content-Security-Policy, no framing, no referrer.
 - The only writes are the four `api/push/*` calls that subscribe a device. They need a session, a same-origin `Origin`, a JSON body under 16 KB, and an endpoint at a real push service (Apple, Google, Mozilla, Microsoft). A subscription cannot make the tracker call anywhere else.
 - The push signing key and subscriptions live in `data/vapid_private.pem` and `data/push_subscriptions.json` (git-ignored, mode 600). Delete the subscriptions file to unsubscribe everything.
+
+## Loud phone alarms
+
+Web push and Telegram arrive as ordinary notifications, so a phone on silent or in a Focus mode swallows them. `phone_alert.py` sends the important ones through [Pushover](https://pushover.net) instead, which can ring through silent mode.
+
+| Activity | Pushover | ntfy |
+|----------|----------|------|
+| Military (radio callsigns, military aircraft in range or entering a zone), emergencies, a restricted area going active | **Emergency priority (alarm)**: siren, repeats every minute for 30 minutes until you acknowledge it | priority 5 |
+| Restricted-area NOTAMs and reminders | High priority: ignores Pushover's quiet hours | priority 4 |
+| Airspace, keyword radio calls | not sent (the web app and Discord still have them) | not sent |
+
+After 6 alarms in an hour (`PHONE_ALARM_MAX_PER_HOUR`), the rest go out as high priority, so a busy afternoon cannot leave the phone wailing. Emergencies always ring.
+
+**Setting up Pushover (iPhone):**
+
+1. Install Pushover from the App Store and create an account. It is free for 30 days, then a one-off purchase.
+2. On [pushover.net](https://pushover.net), copy **Your User Key** into `.env` as `PUSHOVER_USER_KEY`.
+3. Under **Your Applications**, choose **Create an Application/API Token** and name it ATC Ops. Copy its token into `.env` as `PUSHOVER_APP_TOKEN`.
+4. In the Pushover app, open **Settings** and turn on **Critical Alerts** for emergency priority, then allow it when iOS asks. Without this the alarm still repeats, but it obeys the mute switch and Focus.
+5. Restart the tracker (or wait for the next auto-update). Then run `venv/bin/python phone_alert.py test`: the phone should sound a siren until you acknowledge it.
+
+Android users can use [ntfy](https://ntfy.sh) for free instead (or as well): set `NTFY_URL` to `https://ntfy.sh/` followed by a long random topic name, and subscribe to that topic in the ntfy app. Anyone who knows the topic name can read it, so make it unguessable, or use `NTFY_TOKEN` with a protected topic.
+
+Military web push notifications are now also sent as urgent and stay on screen until dismissed.
 
 ## Auto-update
 

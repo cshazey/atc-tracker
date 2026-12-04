@@ -49,6 +49,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -303,7 +304,10 @@ _MILITARY_CONTEXT_RE = re.compile(
     r"SQUADRON|SQN|AMBERLEY|WILLIAMTOWN|RICHMOND|EDINBURGH|TOWNSVILLE|OAKEY|"
     r"PEARCE|TINDAL|DARWIN|NOWRA|EAST\s*SALE|FORMATION|TANKER|REFUEL\w*|"
     r"GROWLER|HORNET|POSEIDON|WEDGETAIL|GLOBEMASTER|HERCULES|SPARTAN|"
-    r"BLACKHAWK|CHINOOK|TAIPAN|ROULETTES?)\b",
+    r"BLACKHAWK|CHINOOK|TAIPAN|ROULETTES?|"
+    # Fast jets: "a formation of two F-18s", "low jet route"
+    r"F\s*-?\s*(?:18|35|111|16|22)S?|F\s*EIGHTEENS?|SUPER\s*HORNETS?|FIGHTERS?|"
+    r"FAST\s*JETS?|JET\s*ROUTE|LOW\s*JET|AIR\s*COMBAT|INTERCEPT\w*)\b",
     re.IGNORECASE,
 )
 
@@ -453,6 +457,10 @@ class Registry:
         # ATC ID prefix -> record, for clean ADS-B idents. See lookup_prefix().
         self._by_prefix: dict[str, CallsignRecord] = {}
         self._token_cache: dict[str, Optional[tuple[CallsignRecord, float, str]]] = {}
+        # Callsign -> when it was last heard as a strong hit. Once "Carbine, a
+        # formation of two F-18s" has been heard, the controller's later bare
+        # "Carbine, Brisbane Centre" is the same formation, not the English word.
+        self._recent_strong: dict[str, float] = {}
         self._loaded = False
         self._max_words = 1
 
@@ -766,8 +774,9 @@ class Registry:
             return True
         return token in _lookalike_words()
 
-    def match(self, text: str) -> list[Match]:
+    def match(self, text: str, now: Optional[float] = None) -> list[Match]:
         """Every military callsign detected in one transcript, best first."""
+        now = time.time() if now is None else now
         if not text:
             return []
         self.load()
@@ -816,6 +825,10 @@ class Registry:
                 " ".join(upper[:i] + upper[i + span:])
             ))
             verdict = self._admit(rec, kind, confidence, upper, i, span, flight, has_context)
+            if not verdict and kind == "exact" and self._heard_recently(rec.callsign, now, upper, i, span):
+                verdict = True
+            if verdict:
+                self._recent_strong[rec.callsign] = now
             if verdict is None:
                 i += 1
                 continue
@@ -836,6 +849,23 @@ class Registry:
                 found[rec.callsign] = match
             i += span
         return sorted(found.values(), key=lambda m: (not m.strong, -m.confidence, m.callsign))
+
+    def _heard_recently(self, callsign: str, now: float, upper: list[str],
+                        start: int, span: int) -> bool:
+        """Was this callsign a strong hit a short while ago (any station)?"""
+        window = config.MILITARY_STICKY_SEC
+        last = self._recent_strong.get(callsign)
+        if not window or last is None or not 0 <= now - last <= window:
+            return False
+        # Only when the transmission opens with it, the way a controller
+        # addresses the formation ("Carbine, Brisbane Centre", "Carbine
+        # traffic twelve o'clock"). Mid-sentence it is usually the place or
+        # procedure of the same name ("final for Marina Mirage", "the Marlin
+        # six arrival").
+        if start != 0:
+            return False
+        after = upper[span] if span < len(upper) else ""
+        return after not in PHONETIC_ALPHABET
 
     def _admit(
         self,
