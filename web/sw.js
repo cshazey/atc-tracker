@@ -3,7 +3,7 @@
  * tracker is unreachable. API responses are never cached — stale aircraft
  * positions are worse than none. */
 'use strict';
-const SHELL = 'atc-shell-v3';
+const SHELL = 'atc-shell-v4';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', e => {
@@ -39,7 +39,8 @@ self.addEventListener('push', e => {
     badge: 'icon-192.png',
     data: {url: d.url || ''},
     timestamp: d.ts ? d.ts * 1000 : Date.now(),
-    requireInteraction: d.category === 'emergency',
+    requireInteraction: d.category === 'emergency' || !!d.urgent,
+    vibrate: d.urgent ? [400, 150, 400, 150, 400] : undefined,
   };
   e.waitUntil(self.registration.showNotification(d.title || 'ATC Ops', opts));
 });

@@ -52,6 +52,7 @@ import airspace
 import config
 import geo
 import military_callsigns
+import phone_alert
 import radio_intel
 import restricted_area
 import transcription
@@ -2691,9 +2692,15 @@ def _push_listener(notifier):
             item["category"], item["title"], item.get("body", ""),
             url=item.get("url") or _web_link(item.get("hex", ""), relative=True),
             tag=(f"{item['category']}-{item['hex']}" if item.get("hex") else ""),
-            urgent=item.get("level", 0) >= activity.LEVEL_URGENT,
+            urgent=(item.get("level", 0) >= activity.LEVEL_URGENT
+                    or item["category"] in _ALARM_CATEGORIES),
         )
     return listener
+
+
+# Categories that ring as an alarm on the phone (Pushover / ntfy), and are sent
+# to the web app as urgent so the notification stays on screen.
+_ALARM_CATEGORIES = {c.strip().lower() for c in config.PHONE_ALARM_CATEGORIES.split(",") if c.strip()}
 
 
 def _announce_map_urls() -> None:
@@ -5097,6 +5104,13 @@ def main() -> None:
             target=_keyboard_listener, args=(state,), daemon=True, name="keyboard"
         )
         kb_thread.start()
+
+        phone = phone_alert.from_config(on_log=lambda msg, warn=False: display.log(
+            Text(msg, style="dim yellow" if warn else "dim cyan")))
+        if phone.enabled:
+            phone.start()
+            activity.FEED.subscribe(phone.listener)
+            display.log(Text(f"Phone alarms on via {', '.join(phone.services())}", style="dim cyan"))
 
         if state.military_enabled:
             military_callsigns.start_auto_refresh(
