@@ -455,7 +455,7 @@ class _Handler(BaseHTTPRequestHandler):
                 endpoint = str(body.get("endpoint") or "")
                 if not push.store.get(endpoint):
                     return self._json({"error": "this device is not subscribed"}, 404)
-                push.notifier.notify("test", "✅ ATC Ops notifications work",
+                push.notifier.notify("test", "ATC Ops notifications are working",
                                      "You'll be told about the categories you picked.",
                                      tag="atc-test", only=endpoint)
                 return self._json({"ok": True})

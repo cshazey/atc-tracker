@@ -162,10 +162,11 @@ check("timeline falls back to stored events", json.loads(body)["items"][0]["icon
 st, _, body = req("GET", "/api/timeline?hex=../../x", auth)
 check("timeline rejects junk hex", json.loads(body), {"items": []})
 import activity  # noqa: E402
-activity.publish("military", "SIC first seen", level=1, hex_="7c5c42")
+activity.publish("military", "\U0001f6e1 \U0001f4c5 SIC first seen", "11:30 \u2192 13:45", level=1, hex_="7c5c42")
 st, _, body = req("GET", "/api/activity?after=0", auth)
 items = json.loads(body)
-check("activity feed", items[-1]["title"], "SIC first seen")
+check("activity feed (emoji stripped for the app and push)", items[-1]["title"], "SIC first seen")
+check("…arrows in text survive", items[-1]["body"], "11:30 \u2192 13:45")
 st, _, body = req("GET", f"/api/activity?after={items[-1]['id']}", auth)
 check("activity since", json.loads(body), [])
 st, _, body = req("GET", "/api/push/config", auth)
